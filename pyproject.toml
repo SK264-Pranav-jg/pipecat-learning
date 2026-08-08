@@ -1,0 +1,10 @@
+[project]
+name = "colca-voice-agent"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi[standard]>=0.141.1",
+    "pipecat-ai[aws,cartesia,elevenlabs,rnnoise,sarvam,soundfile]>=1.7.0",
+]
