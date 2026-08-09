@@ -444,12 +444,16 @@ source = { virtual = "." }
 dependencies = [
     { name = "fastapi", extra = ["standard"] },
     { name = "pipecat-ai", extra = ["aws", "rnnoise", "sarvam", "soundfile"] },
+    { name = "pipecat-vobiz" },
+    { name = "python-dotenv" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.141.1" },
     { name = "pipecat-ai", extras = ["aws", "cartesia", "elevenlabs", "rnnoise", "sarvam", "soundfile"], specifier = ">=1.7.0" },
+    { name = "pipecat-vobiz", specifier = ">=0.0.3" },
+    { name = "python-dotenv", specifier = ">=1.2.2" },
 ]
 
 [[package]]
@@ -1576,6 +1580,19 @@ sarvam = [
 ]
 soundfile = [
     { name = "soundfile" },
+]
+
+[[package]]
+name = "pipecat-vobiz"
+version = "0.0.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "pipecat-ai" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/6d/7b/eeae4596af699d79acefdd3c64d54cc69ce13a5d89e2d3d17ccc31ee2812/pipecat_vobiz-0.0.3.tar.gz", hash = "sha256:340d06f268a3ebad8f45f0a432ad2904017b45dab02cdeae2c7d0881e6365c74", size = 21216, upload-time = "2026-05-15T04:01:43.165Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ce/48/58da3f1113ff48449b13a4d9f211c3b2a6e1f9f003c373e05f9d29650d91/pipecat_vobiz-0.0.3-py3-none-any.whl", hash = "sha256:7b226289ae1f19fff8a22f3d7e4997c1b3f31724e6371212f0678bec0facbf54", size = 8912, upload-time = "2026-05-15T04:01:42.129Z" },
 ]
 
 [[package]]
