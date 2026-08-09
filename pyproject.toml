@@ -5,8 +5,13 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "alembic>=1.19.1",
+    "asyncpg>=0.31.0",
+    "boto3>=1.43.56",
     "fastapi[standard]>=0.141.1",
     "pipecat-ai[aws,cartesia,elevenlabs,rnnoise,sarvam,soundfile]>=1.7.0",
     "pipecat-vobiz>=0.0.3",
+    "psycopg2-binary>=2.9.12",
     "python-dotenv>=1.2.2",
+    "sqlalchemy[asyncio]>=2.0.51",
 ]

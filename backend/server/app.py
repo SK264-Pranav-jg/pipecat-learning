@@ -132,6 +132,7 @@ async def websocket_endpoint(
 
     logger.info(f"[ws] Connection accepted call_id={call_id} provider={provider or 'browser'}")
 
+    vobiz_serializer = None 
     if provider == "vobiz":
         parsed = await parse_vobiz_start(websocket)
         logger.info(f"[ws] Vobiz start parsed: stream_id={parsed.get('stream_id')} call_id={parsed.get('call_id')} format=({parsed.get('encoding')}, {parsed.get('sample_rate')})")
@@ -176,10 +177,10 @@ async def websocket_endpoint(
             audio_out_channels=1,
             audio_in_filter=rnn_noise))
     
-    runner = WorkerRunner(handle_sigint=True) 
+    runner = WorkerRunner(handle_sigint=False) 
 
     try : 
-        task = build_pipeline(
+        task = await build_pipeline(
             transport = transport ,
             call_id = call_id , 
         )

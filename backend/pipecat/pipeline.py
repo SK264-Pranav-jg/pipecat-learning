@@ -24,8 +24,11 @@ from pipecat.services.cartesia.tts import CartesiaTTSService , CartesiaTTSSettin
 from pipecat.services.elevenlabs.stt import ElevenLabsRealtimeSTTService , ElevenLabsRealtimeSTTSettings , CommitStrategy 
 from pipecat.services.elevenlabs.tts import ElevenLabsTTSService , ElevenLabsTTSSettings 
 from pipecat.audio.vad.silero import SileroVADAnalyzer , VADParams 
+from pipecat.frames.frames import TTSSpeakFrame , LLMRunFrame 
 
 from backend.core.config import *  
+from backend.agent.tools.retrieval_tool import retrieve_relevant_info 
+from backend.agent.tools.end_call import end_call_tool
 
 transport_params = {
     "webrtc" : lambda : TransportParams(
@@ -77,6 +80,7 @@ async def build_pipeline(
     if TTS_PROVIDER == "cartesia": 
         tts = CartesiaTTSService(
             api_key=CARTESIA_API_KEY , 
+            pause_frame_processing=True,
             voice_id=CARTESIA_VOICE_ID ,
             text_aggregation_mode=TextAggregationMode.SENTENCE , 
             settings=CartesiaTTSSettings(
@@ -90,6 +94,7 @@ async def build_pipeline(
     elif TTS_PROVIDER == "sarvam": 
         tts = SarvamTTSService(
             api_key=SARVAM_API_KEY , 
+            pause_frame_processing=True,
             text_aggregation_mode=TextAggregationMode.SENTENCE , 
             settings=SarvamTTSSettings(
                 model="bulbul:v3", 
@@ -102,6 +107,7 @@ async def build_pipeline(
     elif TTS_PROVIDER == "elevenlabs":
         tts = ElevenLabsTTSService(
             api_key=ELEVENLABS_API_KEY , 
+            pause_frame_processing=True,
             settings=ElevenLabsTTSSettings(
                 model="eleven_v3",
                 voice=ELEVENLABS_VOICE_ID , 
@@ -123,7 +129,7 @@ async def build_pipeline(
         )
     )
 
-    context = LLMContext(tools=[]) 
+    context = LLMContext(tools=[end_call_tool , retrieve_relevant_info]) 
 
     silero_vad = SileroVADAnalyzer(
         # sample rate to be adjusted 
@@ -152,5 +158,32 @@ async def build_pipeline(
 
     task = PipelineWorker(pipeline=pipeline)
 
+    # this adds some latency so change it to hardcoded responses if needed  
+    @aws_llm.event_handler("on_function_calls_started")
+    async def on_function_calls_started(service,funtion_calls): 
+        func_name = function_calls[0].function_name 
+
+        if func_name == "retrive_relevant_info": 
+            ack_context = LLMContext(messages=[
+                {
+                    "role" : "system" , 
+                    "content" : """Generate a brief , natural acknowledgement (max 10 words) for the user's request , 
+                    Just an acknowledgement and that you are working on it and maybe tell me to hold on for a sec naturally based
+                    on the context"""
+                }, 
+                { "role" : "user" , 
+                "content" : f"Function being called {func_name}"},
+            ])
+            acknowledgement = await service.run_inference(ack_context) 
+            if acknowledgement: 
+                await tts.queue_frame(TTSSpeakFrame(acknowledgement))
+    
+    @aws_llm.event_handler("on_client_connected") 
+    async def on_client_connected(transport,websocket): 
+        context.add_message({
+            "role" : "system" , 
+            "content" : "Hello",
+        })
+        await tts.queue_frames([LLMRunFrame()])
 
     return task 
