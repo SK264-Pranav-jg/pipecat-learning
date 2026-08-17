@@ -1,189 +1,169 @@
-import asyncio
-import logging 
-import uuid 
-import time 
+"""Builds the STT/TTS-provider-agnostic conversation pipeline for one call.
 
-from pipecat.transcriptions.language import Language 
-from pipecat.pipeline.pipeline import Pipeline 
-from pipecat.workers.runner import WorkerRunner
-from pipecat.pipeline.worker import PipelineParams , PipelineWorker  
-from pipecat.processors.aggregators.llm_context import LLMContext 
+Callers (server/routers/vobiz.py, server/routers/webrtc.py) construct a
+transport themselves (Vobiz's serializer needs the negotiated `start` event
+first; WebRTC's connection comes from the SDP offer/answer exchange) and pass
+it in here along with the tenant persona + lead context for this call.
+"""
+
+from dataclasses import dataclass
+from typing import Any
+
+from pipecat.audio.filters.rnnoise_filter import RNNoiseFilter
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
-    LLMContextAggregatorPair , LLMUserAggregatorParams 
+    AssistantTurnStoppedMessage,
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+    UserTurnStoppedMessage,
 )
-from pipecat.runner.types import RunnerArguments 
-from pipecat.runner.utils import create_transport 
-from pipecat.transports.base_transport import BaseTransport, TransportParams 
-
-from pipecat.services.aws.llm import AWSBedrockLLMService , AWSBedrockLLMSettings 
+from pipecat.processors.frameworks.rtvi import RTVIServerMessageFrame
+from pipecat.services.aws.llm import AWSBedrockLLMService, AWSBedrockLLMSettings
+from pipecat.services.cartesia.stt import CartesiaSTTService, CartesiaSTTSettings
+from pipecat.services.cartesia.tts import CartesiaTTSService, CartesiaTTSSettings, GenerationConfig
+from pipecat.services.elevenlabs.stt import ElevenLabsRealtimeSTTService, ElevenLabsRealtimeSTTSettings
+from pipecat.services.elevenlabs.tts import ElevenLabsTTSService, ElevenLabsTTSSettings
+from pipecat.services.sarvam.stt import SarvamSTTService, SarvamSTTSettings
+from pipecat.services.sarvam.tts import SarvamTTSService, SarvamTTSSettings
 from pipecat.services.tts_service import TextAggregationMode
-from pipecat.services.sarvam.stt import SarvamSTTService , SarvamSTTSettings 
-from pipecat.services.sarvam.tts import SarvamTTSService , SarvamTTSSettings
-from pipecat.services.cartesia.stt import CartesiaSTTService , CartesiaSTTSettings 
-from pipecat.services.cartesia.tts import CartesiaTTSService , CartesiaTTSSettings , GenerationConfig
-from pipecat.services.elevenlabs.stt import ElevenLabsRealtimeSTTService , ElevenLabsRealtimeSTTSettings , CommitStrategy 
-from pipecat.services.elevenlabs.tts import ElevenLabsTTSService , ElevenLabsTTSSettings 
-from pipecat.audio.vad.silero import SileroVADAnalyzer , VADParams 
-from pipecat.frames.frames import TTSSpeakFrame , LLMRunFrame 
+from pipecat.transcriptions.language import Language
+from pipecat.transports.base_transport import BaseTransport
 
-from backend.core.config import *  
-from backend.agent.tools.retrieval_tool import retrieve_relevant_info 
+from backend.agent.prompt import build_system_prompt
 from backend.agent.tools.end_call import end_call_tool
+from backend.agent.tools.retrieval_tool import retrieve_relevant_info
+from backend.core.config import (
+    AWS_ACCESS_KEY_ID,
+    AWS_REGION,
+    AWS_SECRET_ACCESS_KEY,
+    AWS_SESSION_TOKEN,
+    CARTESIA_API_KEY,
+    CARTESIA_MODEL,
+    CARTESIA_VOICE_ID,
+    ELEVENLABS_API_KEY,
+    ELEVENLABS_VOICE_ID,
+    MAIN_MODEL_ID,
+    SARVAM_API_KEY,
+    STT_PROVIDER,
+    TTS_PROVIDER,
+)
+from backend.pipecat.transports import build_vad_analyzer
+from backend.services.rag.ingest import get_read_backend
 
-transport_params = {
-    "webrtc" : lambda : TransportParams(
-        audio_in_enabled = True , 
-        audio_out_enabled = True , 
-        audio_in_sample_rate=16000,
-        audio_out_sample_rate=16000, 
-        audio_in_channels=1,
-        audio_out_channels=1,
-    )
-}
 
-async def build_pipeline(
-    transport , 
-    call_id , 
-): 
+@dataclass
+class CallContext:
+    """Passed as `PipelineWorker(app_resources=...)` — reachable from every
+    tool call via `FunctionCallParams.app_resources`, and from the
+    `on_pipeline_finished` handler via `worker.app_resources`.
+    """
 
-    session_id = str(uuid.uuid4()) 
-    call_id = call_id or session_id 
+    call_id: str
+    tenant_id: str
+    tenant_slug: str
+    rag_backend: Any
+    transcript: list[dict]
 
 
-    # STT service selection 
-    if STT_PROVIDER == "elevenlabs": 
-        stt = ElevenLabsRealtimeSTTService(
-            api_key=ELEVENLABS_API_KEY , 
-            settings=ElevenLabsRealtimeSTTSettings(
-                filter_background_audio=True , 
-                language=Language.EN,
-            )
-        ) 
-    
-    elif STT_PROVIDER == "cartesia": 
-        stt = CartesiaSTTService(
-            api_key=CARTESIA_API_KEY,
-            settings=CartesiaSTTSettings(
-                model="ink-2", 
-                language=Language.EN, 
-            )
+def _build_stt():
+    if STT_PROVIDER == "elevenlabs":
+        return ElevenLabsRealtimeSTTService(
+            api_key=ELEVENLABS_API_KEY,
+            settings=ElevenLabsRealtimeSTTSettings(filter_background_audio=True, language=Language.EN),
         )
-
-    elif STT_PROVIDER == "sarvam": 
-        stt = SarvamSTTService(
+    if STT_PROVIDER == "sarvam":
+        return SarvamSTTService(
             api_key=SARVAM_API_KEY,
             settings=SarvamSTTSettings(language=Language.EN_IN),
-            model="saaras:v3"
+            model="saaras:v3",
         )
+    # default: cartesia
+    return CartesiaSTTService(
+        api_key=CARTESIA_API_KEY,
+        settings=CartesiaSTTSettings(model="ink-2", language=Language.EN),
+    )
 
-    # TTS provider 
-    if TTS_PROVIDER == "cartesia": 
-        tts = CartesiaTTSService(
-            api_key=CARTESIA_API_KEY , 
-            pause_frame_processing=True,
-            voice_id=CARTESIA_VOICE_ID ,
-            text_aggregation_mode=TextAggregationMode.SENTENCE , 
-            settings=CartesiaTTSSettings(
-                model="sonic-3-5",
-                generation_config= GenerationConfig(
-                    speed=1.1, 
-                )
-            )
-        )
-    
-    elif TTS_PROVIDER == "sarvam": 
-        tts = SarvamTTSService(
-            api_key=SARVAM_API_KEY , 
-            pause_frame_processing=True,
-            text_aggregation_mode=TextAggregationMode.SENTENCE , 
-            settings=SarvamTTSSettings(
-                model="bulbul:v3", 
-                language=Language.EN_IN,
-                pace=1.1, 
-                voice="priya",
-            )
-        )
-    
-    elif TTS_PROVIDER == "elevenlabs":
-        tts = ElevenLabsTTSService(
-            api_key=ELEVENLABS_API_KEY , 
-            pause_frame_processing=True,
-            settings=ElevenLabsTTSSettings(
-                model="eleven_v3",
-                voice=ELEVENLABS_VOICE_ID , 
-                speed=1.1 ,
-            )
-        )
-    
 
-    # LLM / agent provider 
+def _build_tts():
+    if TTS_PROVIDER == "sarvam":
+        return SarvamTTSService(
+            api_key=SARVAM_API_KEY,
+            text_aggregation_mode=TextAggregationMode.SENTENCE,
+            settings=SarvamTTSSettings(model="bulbul:v3", language=Language.EN_IN, pace=1.1, voice="priya"),
+        )
+    if TTS_PROVIDER == "elevenlabs":
+        return ElevenLabsTTSService(
+            api_key=ELEVENLABS_API_KEY,
+            settings=ElevenLabsTTSSettings(model="eleven_v3", voice=ELEVENLABS_VOICE_ID, speed=1.1),
+        )
+    # default: cartesia
+    return CartesiaTTSService(
+        api_key=CARTESIA_API_KEY,
+        voice_id=CARTESIA_VOICE_ID,
+        text_aggregation_mode=TextAggregationMode.SENTENCE,
+        settings=CartesiaTTSSettings(model=CARTESIA_MODEL, generation_config=GenerationConfig(speed=1.1)),
+    )
 
-    aws_llm = AWSBedrockLLMService(
-        aws_access_key=AWS_ACCESS_KEY_ID, 
-        aws_secret_key=AWS_SECRET_ACCESS_KEY , 
-        aws_session_token=AWS_SESSION_TOKEN, 
-        aws_region=AWS_REGION ,
+
+def build_pipeline(
+    transport: BaseTransport,
+    call_ctx: CallContext,
+    persona: dict,
+    lead_context: dict,
+):
+    """Returns (pipeline, call_ctx). `call_ctx.transcript` is mutated in place
+    by the turn-stopped handlers below — read it from `on_pipeline_finished`.
+    """
+    stt = _build_stt()
+    tts = _build_tts()
+
+    llm = AWSBedrockLLMService(
+        aws_access_key=AWS_ACCESS_KEY_ID,
+        aws_secret_key=AWS_SECRET_ACCESS_KEY,
+        aws_session_token=AWS_SESSION_TOKEN,
+        aws_region=AWS_REGION,
         settings=AWSBedrockLLMSettings(
-            model=MAIN_MODEL_ID , 
-
-        )
+            model=MAIN_MODEL_ID,
+            system_instruction=build_system_prompt(persona, lead_context),
+        ),
     )
 
-    context = LLMContext(tools=[end_call_tool , retrieve_relevant_info]) 
-
-    silero_vad = SileroVADAnalyzer(
-        # sample rate to be adjusted 
-        params=VADParams( 
-            confidence=0.7 ,
-            start_secs=0.2,
-            stop_secs=0.2,
-            min_volume=0.6 
-        )
-    )
+    context = LLMContext(tools=[end_call_tool, retrieve_relevant_info])
 
     aggregator = LLMContextAggregatorPair(
-        context=context, 
-        user_params=LLMUserAggregatorParams(vad_analyzer=silero_vad)
+        context=context,
+        user_params=LLMUserAggregatorParams(vad_analyzer=build_vad_analyzer()),
     )
 
-    pipeline = Pipeline([
-        transport.input() , 
-        stt , 
-        aggregator.user() , 
-        aws_llm , 
-        tts , 
-        transport.output() , 
-        aggregator.assistant()
-    ])
+    async def _push_transcript_update(role: str, content: str, timestamp: str):
+        if not content:
+            return
+        call_ctx.transcript.append({"role": role, "content": content, "timestamp": timestamp})
+        await aggregator.user().push_frame(
+            RTVIServerMessageFrame(
+                data={"type": "transcript-update", "role": role, "content": content, "timestamp": timestamp}
+            )
+        )
 
-    task = PipelineWorker(pipeline=pipeline)
+    @aggregator.user().event_handler("on_user_turn_stopped")
+    async def on_user_turn_stopped(agg, strategy, message: UserTurnStoppedMessage):
+        await _push_transcript_update("user", message.content or "", message.timestamp)
 
-    # this adds some latency so change it to hardcoded responses if needed  
-    @aws_llm.event_handler("on_function_calls_started")
-    async def on_function_calls_started(service,funtion_calls): 
-        func_name = function_calls[0].function_name 
+    @aggregator.assistant().event_handler("on_assistant_turn_stopped")
+    async def on_assistant_turn_stopped(agg, message: AssistantTurnStoppedMessage):
+        await _push_transcript_update("assistant", message.content or "", message.timestamp)
 
-        if func_name == "retrive_relevant_info": 
-            ack_context = LLMContext(messages=[
-                {
-                    "role" : "system" , 
-                    "content" : """Generate a brief , natural acknowledgement (max 10 words) for the user's request , 
-                    Just an acknowledgement and that you are working on it and maybe tell me to hold on for a sec naturally based
-                    on the context"""
-                }, 
-                { "role" : "user" , 
-                "content" : f"Function being called {func_name}"},
-            ])
-            acknowledgement = await service.run_inference(ack_context) 
-            if acknowledgement: 
-                await tts.queue_frame(TTSSpeakFrame(acknowledgement))
-    
-    @aws_llm.event_handler("on_client_connected") 
-    async def on_client_connected(transport,websocket): 
-        context.add_message({
-            "role" : "system" , 
-            "content" : "Hello",
-        })
-        await tts.queue_frames([LLMRunFrame()])
+    pipeline = Pipeline(
+        [
+            transport.input(),
+            stt,
+            aggregator.user(),
+            llm,
+            tts,
+            transport.output(),
+            aggregator.assistant(),
+        ]
+    )
 
-    return task 
+    return pipeline, aggregator

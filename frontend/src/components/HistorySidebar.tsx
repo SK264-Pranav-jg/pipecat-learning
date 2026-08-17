@@ -7,14 +7,25 @@ const LED_CLASS: Record<string, string> = {
   Interested: 'led-green',
   'Follow-up Required': 'led-amber',
   'Not Interested': 'led-slate',
+  'Technical difficulties': 'led-amber',
+  'Call interrupted': 'led-slate',
+  COMPLETED: 'led-green',
+  NOT_ANSWERED: 'led-slate',
+  BUSY: 'led-slate',
+  FAILED: 'led-slate',
 }
 
 function ledClass(outcome: Disposition | null | undefined): string {
-  return (outcome && LED_CLASS[outcome]) || 'led-pending'
+  if (!outcome) return 'led-pending'
+  if (LED_CLASS[outcome]) return LED_CLASS[outcome]
+  const match = Object.keys(LED_CLASS).find(k => k.toLowerCase() === outcome.toLowerCase())
+  return match ? LED_CLASS[match] : 'led-slate'
 }
 
-function formatDate(iso: string): string {
+function formatDate(iso?: string | null): string {
+  if (!iso) return '—'
   const d = new Date(iso)
+  if (isNaN(d.getTime())) return '—'
   const now = new Date()
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate())
   const yestStart = new Date(todayStart.getTime() - 86400000)
@@ -69,11 +80,14 @@ function groupByLead(calls: CallListItem[]): LeadGroup[] {
     const key = c.phone_number || `call:${c.call_id}`
     let group = groups.get(key)
     if (!group) {
+      const leadName = c.lead_context?.lead_name || c.phone_number || 'Unknown lead'
+      const rawCompany = c.lead_context?.company_name
+      const leadCompany = rawCompany && rawCompany !== 'your company' ? rawCompany : undefined
       group = {
         key,
         phoneNumber: c.phone_number,
-        name: c.lead_context?.lead_name || c.phone_number || 'Unknown lead',
-        company: c.lead_context?.company_name,
+        name: leadName,
+        company: leadCompany,
         calls: [],
       }
       groups.set(key, group)
@@ -82,7 +96,9 @@ function groupByLead(calls: CallListItem[]): LeadGroup[] {
     group.calls.push(c)
     // Calls are already sorted most-recent-first; prefer the freshest
     // lead_context for the group's display name/company.
-    if (!group.company && c.lead_context?.company_name) group.company = c.lead_context.company_name
+    if (!group.company && c.lead_context?.company_name && c.lead_context.company_name !== 'your company') {
+      group.company = c.lead_context.company_name
+    }
   }
 
   return order.map(key => groups.get(key)!)
@@ -92,17 +108,16 @@ interface HistorySidebarProps {
   calls: CallListItem[]
   selectedId: string | null
   sidebarOpen: boolean
+  companyName?: string
   onSelect: (callId: string) => void
-  onDelete: (callId: string) => void
+  onDelete: (callId: string | string[]) => void
   onSelectLead: (phoneNumber: string) => void
 }
 
 export default function HistorySidebar({ calls, selectedId, sidebarOpen, onSelect, onDelete, onSelectLead }: HistorySidebarProps) {
-  // API already limits to 50 calls, but this ensures no performance issues
-  // if the limit is increased in the future
-  const displayCalls = calls.slice(0, 50)
+  const visibleCalls = calls.slice(0, 50)
   const hasMore = calls.length > 50
-  const groups = useMemo(() => groupByLead(displayCalls), [displayCalls])
+  const groups = useMemo(() => groupByLead(visibleCalls), [visibleCalls])
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
 
   const toggleExpanded = (key: string) => {
@@ -122,7 +137,9 @@ export default function HistorySidebar({ calls, selectedId, sidebarOpen, onSelec
       </div>
 
       {groups.length === 0 ? (
-        <div className="sidebar-empty">No calls yet</div>
+        <div className="sidebar-empty">
+          No calls yet
+        </div>
       ) : (
         <ul className="session-list">
           {groups.map(group => {
@@ -133,8 +150,13 @@ export default function HistorySidebar({ calls, selectedId, sidebarOpen, onSelec
                 <div className="lead-group-header">
                   <button
                     className="lead-item"
-                    onClick={() => group.phoneNumber && onSelectLead(group.phoneNumber)}
-                    disabled={!group.phoneNumber}
+                    onClick={() => {
+                      if (group.calls.length === 1) {
+                        onSelect(group.calls[0].call_id)
+                      } else if (group.phoneNumber) {
+                        onSelectLead(group.phoneNumber)
+                      }
+                    }}
                   >
                     <div className="call-item">
                       <span className="call-item-led">
@@ -142,7 +164,9 @@ export default function HistorySidebar({ calls, selectedId, sidebarOpen, onSelec
                       </span>
                       <div className="call-item-body">
                         <span className="session-item-title">{group.name}</span>
-                        {group.company && <span className="call-item-company">{group.company}</span>}
+                        {group.company && group.company !== 'your company' && (
+                          <span className="call-item-company">{group.company}</span>
+                        )}
                         <span className="session-item-date">{formatDate(group.calls[0].created_at)}</span>
                       </div>
                     </div>
@@ -151,12 +175,32 @@ export default function HistorySidebar({ calls, selectedId, sidebarOpen, onSelec
                     <span className="lead-call-count">{group.calls.length}</span>
                   )}
                   <button
-                    className={`lead-chevron ${isOpen ? 'open' : ''}`}
-                    onClick={() => toggleExpanded(group.key)}
-                    title={isOpen ? 'Collapse' : 'Expand'}
+                    className="call-delete-btn"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      if (group.calls.length === 1) {
+                        if (confirm(`Delete call with ${group.name}?`)) {
+                          onDelete(group.calls[0].call_id)
+                        }
+                      } else {
+                        if (confirm(`Delete all ${group.calls.length} calls with ${group.name}?`)) {
+                          onDelete(group.calls.map(c => c.call_id))
+                        }
+                      }
+                    }}
+                    title={group.calls.length > 1 ? `Delete all ${group.calls.length} calls` : "Delete call"}
                   >
-                    <ChevronIcon />
+                    <TrashIcon />
                   </button>
+                  {group.calls.length > 1 && (
+                    <button
+                      className={`lead-chevron ${isOpen ? 'open' : ''}`}
+                      onClick={() => toggleExpanded(group.key)}
+                      title={isOpen ? 'Collapse' : 'Expand'}
+                    >
+                      <ChevronIcon />
+                    </button>
+                  )}
                 </div>
 
                 {isOpen && (

@@ -1,5 +1,8 @@
 from pipecat.services.llm_service import FunctionCallParams
+from pipecat.adapters.schemas.direct_function import tool_options
+from pipecat.frames.frames import EndWorkerFrame
     
+@tool_options(cancel_on_interruption=True) 
 async def end_call_tool(params : FunctionCallParams): 
     """Disconnects the current phone call.
     
@@ -10,4 +13,10 @@ async def end_call_tool(params : FunctionCallParams):
     
     IMPORTANT: Speak your polite farewell message to the user FIRST, and then call this tool in the same turn. Do not pass any parameters.
     """
+
+    await params.result_callback({"call_ended":True},)
+    await params.llm.push_frame(EndWorkerFrame())
+
+
+
 

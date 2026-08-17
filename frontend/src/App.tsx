@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { PipecatClient, RTVIEvent } from '@pipecat-ai/client-js'
-import type { BotOutputText } from '@pipecat-ai/client-react'
 import {
   PipecatClientAudio,
   PipecatClientMicToggle,
@@ -8,12 +7,12 @@ import {
   VoiceVisualizer,
   usePipecatClient,
   usePipecatClientTransportState,
-  usePipecatConversation,
   useRTVIClientEvent,
 } from '@pipecat-ai/client-react'
-import { WebSocketTransport, ProtobufFrameSerializer } from '@pipecat-ai/websocket-transport'
+import { SmallWebRTCTransport } from '@pipecat-ai/small-webrtc-transport'
 
 import {
+  API_URL,
   createCallContext,
   createVobizCall,
   deleteCall,
@@ -21,13 +20,15 @@ import {
   getLeadSummary,
   hangupVobizCall,
   listCalls,
-  wsUrlForCall,
+  subscribeToCallEvents,
 } from './api'
-import type { CallInsights, CallListItem, LeadBrief, LeadSummary, PreCallContext } from './api'
+import type { BotConfig, CallInsights, CallListItem, LeadBrief, LeadSummary, PreCallContext } from './api'
 import BriefForm from './components/BriefForm'
 import DispositionPanel from './components/DispositionPanel'
 import HistorySidebar from './components/HistorySidebar'
 import LeadDashboard from './components/LeadDashboard'
+import CampaignDashboard from './components/CampaignDashboard'
+import KnowledgeBaseView from './components/KnowledgeBaseView'
 
 // The websocket transport's mic capture requests plain `{ audio: true }` with
 // no way to pass constraints through PipecatClientOptions. Without echo
@@ -53,15 +54,13 @@ if (navigator.mediaDevices?.getUserMedia) {
   }
 }
 
-const pcClient = new PipecatClient({
-  transport: new WebSocketTransport({
-    serializer: new ProtobufFrameSerializer(),
-    recorderSampleRate: 16000,
-    playerSampleRate: 16000,
-  }),
-  enableMic: true,
-  enableCam: false,
-})
+function createPipecatClient() {
+  return new PipecatClient({
+    transport: new SmallWebRTCTransport(),
+    enableMic: true,
+    enableCam: false,
+  })
+}
 
 const SafeProvider = PipecatClientProvider as unknown as React.ComponentType<{
   client: PipecatClient
@@ -69,11 +68,22 @@ const SafeProvider = PipecatClientProvider as unknown as React.ComponentType<{
 }>
 
 export default function App() {
+  const [clientKey, setClientKey] = useState(0)
+  const clientRef = useRef<PipecatClient>(createPipecatClient())
+
+  const recreateClient = useCallback(() => {
+    try {
+      clientRef.current.disconnect().catch(() => { })
+    } catch { }
+    clientRef.current = createPipecatClient()
+    setClientKey(k => k + 1)
+  }, [])
+
   return (
     <div className="vkui-root dark">
-      <SafeProvider client={pcClient}>
+      <SafeProvider key={clientKey} client={clientRef.current}>
         <PipecatClientAudio />
-        <VoiceApp />
+        <VoiceApp onRecreateClient={recreateClient} />
       </SafeProvider>
     </div>
   )
@@ -88,45 +98,129 @@ type AgentState = 'idle' | 'connecting' | 'listening' | 'thinking' | 'speaking'
 // just a "call in progress" view that polls for the call to end.
 type Stage = 'brief' | 'call' | 'dialing' | 'disposition'
 
+interface SavedAppState {
+  stage?: Stage
+  appMode?: 'single_call' | 'campaigns' | 'knowledge_base'
+  currentCallId?: string | null
+  currentBrief?: PreCallContext | null
+  insights?: CallInsights | null
+  summaryPending?: boolean
+  selectedId?: string | null
+  selectedLeadPhone?: string | null
+}
+
+function loadSavedAppState(): SavedAppState {
+  try {
+    const raw = sessionStorage.getItem('colcaAppState')
+    if (raw) return JSON.parse(raw)
+  } catch { }
+  return {}
+}
+
 // ── Main component ────────────────────────────────────────────────────────────
 
-function VoiceApp() {
+type TranscriptTurn = { role: 'user' | 'assistant'; content: string; timestamp: string }
+
+function VoiceApp({ onRecreateClient }: { onRecreateClient: () => void }) {
   const client = usePipecatClient()
   const transportState = usePipecatClientTransportState()
-  const { messages } = usePipecatConversation()
+  const [transcript, setTranscript] = useState<TranscriptTurn[]>([])
+  useRTVIClientEvent(
+    RTVIEvent.ServerMessage,
+    useCallback((msg: any) => {
+      const data = msg?.data ?? msg
+      if (data?.type === 'transcript-update' && data?.role && data?.content) {
+        const text = data.content.trim()
+        if (!text) return
+        setTranscript(prev => {
+          if (prev.length > 0) {
+            const last = prev[prev.length - 1]
+            if (last.role === data.role && last.content === text) {
+              return prev
+            }
+          }
+          return [...prev, { role: data.role, content: text, timestamp: data.timestamp || new Date().toISOString() }]
+        })
+      }
+    }, [])
+  )
+
+  const transcriptContainerRef = useRef<HTMLDivElement>(null)
+  const transcriptEndRef = useRef<HTMLDivElement>(null)
+  const userScrolledUpRef = useRef(false)
   const [agentState, setAgentState] = useState<AgentState>('idle')
   const [toolActive, setToolActive] = useState(false)
   const [toolName, setToolName] = useState('')
-  const transcriptEndRef = useRef<HTMLDivElement>(null)
 
-  // Call lifecycle state
-  const [stage, setStage] = useState<Stage>('brief')
-  const [currentCallId, setCurrentCallId] = useState<string | null>(null)
-  const [currentBrief, setCurrentBrief] = useState<PreCallContext | null>(null)
+  const savedState = useRef<SavedAppState>(loadSavedAppState()).current
+
+  // Call lifecycle state — restored from sessionStorage on page refresh
+  const [stage, setStage] = useState<Stage>(() => savedState.stage || 'brief')
+  const [appMode, setAppMode] = useState<'single_call' | 'campaigns' | 'knowledge_base'>(() => savedState.appMode || 'single_call')
+  const [currentCallId, setCurrentCallId] = useState<string | null>(() => savedState.currentCallId || null)
+  const [currentBrief, setCurrentBrief] = useState<PreCallContext | null>(() => savedState.currentBrief || null)
   const [starting, setStarting] = useState(false)
   const [startError, setStartError] = useState<string | null>(null)
-  const [insights, setInsights] = useState<CallInsights | null>(null)
+  const [insights, setInsights] = useState<CallInsights | null>(() => savedState.insights || null)
   const [loadingInsights, setLoadingInsights] = useState(false)
-  // True while the disposition row exists but the AI summary hasn't landed
-  // yet (summarize_call is a ~15-20s Bedrock round trip) — drives the
-  // "Generating summary…" indicator inside DispositionPanel instead of
-  // blocking the whole view on it.
-  const [summaryPending, setSummaryPending] = useState(false)
+  const [summaryPending, setSummaryPending] = useState(() => savedState.summaryPending || false)
 
-  // History sidebar state
+  // Bot configuration state — synced with BriefForm and localStorage
+  const [botConfig, setBotConfig] = useState<BotConfig>(() => {
+    try {
+      const saved = localStorage.getItem('colcaBotConfig')
+      if (saved) return JSON.parse(saved)
+    } catch { }
+    return {
+      agent_name: 'Alex',
+      client_company: 'Nimesa',
+      value_proposition: '',
+      primary_outcome: '',
+      pain_points: '',
+      case_studies: '',
+      cta_type: 'discovery call',
+      calendar_link: '',
+      voice_id: 'ZUrEGyu8GFMwnHbvLhv2',
+    }
+  })
+
+  // History sidebar state — initialize directly from localStorage to prevent initial blank flash
+  const [selectedCompany, setSelectedCompany] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem('colcaBotConfig')
+      if (saved) {
+        const parsed = JSON.parse(saved)
+        return (parsed.client_company || '').trim()
+      }
+    } catch { }
+    return ''
+  })
+
+  // Refresh botConfig when switching tabs/modes
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem('colcaBotConfig')
+      if (saved) {
+        const parsed = JSON.parse(saved)
+        setBotConfig(parsed)
+        if (parsed.client_company) setSelectedCompany(parsed.client_company)
+      }
+    } catch { }
+  }, [appMode])
   const [calls, setCalls] = useState<CallListItem[]>([])
-  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [selectedId, setSelectedId] = useState<string | null>(() => savedState.selectedId || null)
   const [histInsights, setHistInsights] = useState<CallInsights | null>(null)
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState<string | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(true)
 
   // Lead dashboard state
-  const [selectedLeadPhone, setSelectedLeadPhone] = useState<string | null>(null)
+  const [selectedLeadPhone, setSelectedLeadPhone] = useState<string | null>(() => savedState.selectedLeadPhone || null)
   const [leadSummary, setLeadSummary] = useState<LeadSummary | null>(null)
   const [leadLoading, setLeadLoading] = useState(false)
   const [leadError, setLeadError] = useState<string | null>(null)
   const [prefillLead, setPrefillLead] = useState<Partial<LeadBrief> | null>(null)
+  const [telephonyConnected, setTelephonyConnected] = useState(false)
 
   const isConnected = transportState === 'ready' || transportState === 'connected'
   const isConnecting = transportState === 'connecting' || transportState === 'authenticating'
@@ -152,15 +246,20 @@ function VoiceApp() {
 
   // ── History data ──────────────────────────────────────────────────────────
 
-  const fetchCalls = useCallback(async () => {
+  const fetchCalls = useCallback(async (company?: string) => {
     try {
-      setCalls(await listCalls())
+      const activeTenant = company !== undefined ? company : selectedCompany
+      if (!activeTenant || !activeTenant.trim()) {
+        setCalls([])
+        return
+      }
+      setCalls(await listCalls(30, activeTenant.trim()))
     } catch {
       /* backend not yet running, or no API key configured for this dev session */
     }
-  }, [])
+  }, [selectedCompany])
 
-  useEffect(() => { fetchCalls() }, [fetchCalls])
+  useEffect(() => { fetchCalls(selectedCompany) }, [selectedCompany, fetchCalls])
 
   const viewHistoricalCall = useCallback(async (callId: string) => {
     setSelectedId(callId)
@@ -169,14 +268,14 @@ function VoiceApp() {
     setHistoryLoading(true)
     setHistoryError(null)
     try {
-      setHistInsights(await getCallInsights(callId))
+      setHistInsights(await getCallInsights(callId, selectedCompany || undefined))
     } catch (e) {
       setHistInsights(null)
       setHistoryError(e instanceof Error ? e.message : 'Could not fetch insights for this call.')
     } finally {
       setHistoryLoading(false)
     }
-  }, [])
+  }, [selectedCompany])
 
   const clearHistorySelection = useCallback(() => {
     setSelectedId(null)
@@ -192,14 +291,14 @@ function VoiceApp() {
     setLeadLoading(true)
     setLeadError(null)
     try {
-      setLeadSummary(await getLeadSummary(phoneNumber))
+      setLeadSummary(await getLeadSummary(phoneNumber, selectedCompany || undefined))
     } catch (e) {
       setLeadSummary(null)
       setLeadError(e instanceof Error ? e.message : 'Could not fetch lead details.')
     } finally {
       setLeadLoading(false)
     }
-  }, [])
+  }, [selectedCompany])
 
   const clearLeadSelection = useCallback(() => {
     setSelectedLeadPhone(null)
@@ -212,90 +311,93 @@ function VoiceApp() {
     setStage('brief')
   }, [clearLeadSelection])
 
-  const handleDeleteCall = useCallback(async (callId: string) => {
-    try {
-      await deleteCall(callId)
-      // If the deleted call was selected, clear the selection
-      if (selectedId === callId) {
-        clearHistorySelection()
-      }
-      // Refresh the call list
-      await fetchCalls()
-    } catch (e) {
-      console.error('Failed to delete call:', e)
-      alert('Failed to delete call. Please try again.')
+  const handleDeleteCall = useCallback(async (callId: string | string[]) => {
+    const ids = Array.isArray(callId) ? callId : [callId]
+    const idSet = new Set(ids)
+
+    // 1. Optimistically remove from local state immediately for instant feedback
+    setCalls(prev => prev.filter(c => !idSet.has(c.call_id)))
+    if (selectedId && idSet.has(selectedId)) {
+      clearHistorySelection()
     }
-  }, [selectedId, clearHistorySelection, fetchCalls])
+
+    // 2. Perform backend deletion with allSettled so individual failures don't abort
+    await Promise.allSettled(ids.map(id => deleteCall(id, selectedCompany || undefined)))
+    await fetchCalls(selectedCompany)
+
+    // 3. Refresh lead dashboard if currently viewing the deleted lead
+    if (selectedLeadPhone) {
+      try {
+        const updated = await getLeadSummary(selectedLeadPhone, selectedCompany || undefined)
+        if (!updated || !updated.calls || updated.calls.length === 0) {
+          clearLeadSelection()
+        } else {
+          setLeadSummary(updated)
+        }
+      } catch {
+        clearLeadSelection()
+      }
+    }
+  }, [selectedId, selectedCompany, selectedLeadPhone, clearHistorySelection, clearLeadSelection, fetchCalls])
 
   // ── Call lifecycle: brief -> connect -> disposition ──────────────────────
 
-  // The backend now saves a "pending" row (transcript + basics, no AI
-  // summary) synchronously right on disconnect, before it kicks off the
-  // ~15-20s Bedrock summarization call — so the very first read here almost
-  // always succeeds. A pending row has no outcome yet; poll every couple of
-  // seconds until the real summary lands, updating the disposition view in
-  // place instead of leaving the whole screen on a spinner.
-  const isSummaryPending = (i: CallInsights | null) => !!i && !i.outcome
-
-  const fetchInsightsUntilReady = useCallback(
-    async (callId: string, onUpdate: (insights: CallInsights | null) => void) => {
-      for (let attempt = 0; attempt < 20; attempt++) {
-        try {
-          const result = await getCallInsights(callId)
-          onUpdate(result)
-          if (!isSummaryPending(result)) return
-        } catch {
-          if (attempt === 0) onUpdate(null)
-        }
-        await new Promise(r => setTimeout(r, attempt === 0 ? 500 : 2000))
-      }
-    },
-    []
-  )
-
-  const goToDisposition = useCallback((callId: string) => {
+  const goToDisposition = useCallback(async (callId: string, company?: string) => {
     setStage('disposition')
     setLoadingInsights(true)
-    let summaryLanded = false
-    fetchInsightsUntilReady(callId, result => {
-      setInsights(result)
+    try {
+      const data = await getCallInsights(callId, company)
+      setInsights(data)
+      setSummaryPending(data.summary_pending ?? (!data.outcome && !data.ai_summary))
+    } catch {
+      // Not found yet (backend still processing summary)
+      setInsights({ call_id: callId } as CallInsights)
+      setSummaryPending(true)
+    } finally {
       setLoadingInsights(false)
-      setSummaryPending(isSummaryPending(result))
-      if (!isSummaryPending(result) && !summaryLanded) {
-        summaryLanded = true
-        fetchCalls()
-      }
-    })
-  }, [fetchInsightsUntilReady, fetchCalls])
+    }
+  }, [])
 
   // Browser test path: connects this tab's mic/speaker straight to the
-  // pipeline over a websocket. Nothing rings — it's for trying out the
-  // agent without touching real telephony.
+  // pipeline over a real WebRTC peer connection. Nothing rings — it's for
+  // trying out the bot without placing an actual phone call.
   const handleStartBrowser = useCallback(async (brief: PreCallContext) => {
+    if (starting) return
     setStarting(true)
     setStartError(null)
+    setTranscript([])
     try {
       const { call_id } = await createCallContext(brief)
       setCurrentCallId(call_id)
       setCurrentBrief(brief)
       clearHistorySelection()
-      setStage('call')  // show call screen immediately while connecting
-      await client?.connect({ wsUrl: wsUrlForCall(call_id) })
+      setStage('call') // show call screen immediately while connecting
+      try {
+        if (client && typeof client.initDevices === 'function') {
+          await client.initDevices()
+        }
+      } catch (devErr) {
+        console.warn('initDevices warning:', devErr)
+      }
+      await client?.connect({ connection_url: `${API_URL}/webrtc/offer?call_id=${encodeURIComponent(call_id)}` })
     } catch (e) {
       setStartError(e instanceof Error ? e.message : 'Could not start the call.')
-      setStage('brief')  // revert to brief form on failure
+      setStage('brief') // revert to brief form on failure
+      setCurrentCallId(null)
     } finally {
       setStarting(false)
     }
-  }, [client, clearHistorySelection])
+  }, [client, starting, clearHistorySelection])
 
   // Real telephony path: Ozonetel dials brief.phone_number. The audio never
   // touches this browser tab — Ozonetel bridges straight to the backend's
   // /ws once the callee answers — so there's no transport to connect here,
   // just a "call in progress" view (see the dialing-poll effect below).
   const handleStartCall = useCallback(async (brief: PreCallContext) => {
+    if (starting) return
     setStarting(true)
     setStartError(null)
+    setTranscript([])
     try {
       const { call_id } = await createVobizCall(brief)
       setCurrentCallId(call_id)
@@ -304,10 +406,11 @@ function VoiceApp() {
       setStage('dialing')
     } catch (e) {
       setStartError(e instanceof Error ? e.message : 'Could not place the call.')
+      setCurrentCallId(null)
     } finally {
       setStarting(false)
     }
-  }, [clearHistorySelection])
+  }, [starting, clearHistorySelection])
 
   const [hangingUp, setHangingUp] = useState(false)
 
@@ -318,21 +421,61 @@ function VoiceApp() {
   const handleHangup = useCallback(async () => {
     if (!currentCallId || hangingUp) return
     setHangingUp(true)
+    const activeCompany = currentBrief?.client_company || currentBrief?.company_name || selectedCompany
     try {
       await hangupVobizCall(currentCallId)
     } catch (e) {
       console.error('Hangup error:', e)
     } finally {
       setHangingUp(false)
-      goToDisposition(currentCallId)
+      goToDisposition(currentCallId, activeCompany)
     }
-  }, [currentCallId, hangingUp, goToDisposition])
+  }, [currentCallId, hangingUp, currentBrief, selectedCompany, goToDisposition])
 
   const handleNewCall = useCallback(() => {
+    onRecreateClient()
     setStage('brief')
     setCurrentCallId(null)
     setCurrentBrief(null)
     setInsights(null)
+    setSelectedId(null)
+    setSelectedLeadPhone(null)
+    try {
+      sessionStorage.removeItem('colcaAppState')
+    } catch { }
+  }, [onRecreateClient])
+
+  // ── Session state persistence ─────────────────────────────────────────────
+  useEffect(() => {
+    const toSave: SavedAppState = {
+      stage,
+      appMode,
+      currentCallId,
+      currentBrief,
+      insights,
+      summaryPending,
+      selectedId,
+      selectedLeadPhone,
+    }
+    try {
+      sessionStorage.setItem('colcaAppState', JSON.stringify(toSave))
+    } catch { }
+  }, [stage, appMode, currentCallId, currentBrief, insights, summaryPending, selectedId, selectedLeadPhone])
+
+  // Restore sub-views or active connections on page reload
+  useEffect(() => {
+    if (savedState.selectedId) {
+      viewHistoricalCall(savedState.selectedId)
+    } else if (savedState.selectedLeadPhone) {
+      viewLeadDashboard(savedState.selectedLeadPhone)
+    } else if (savedState.stage === 'disposition' && savedState.currentCallId) {
+      const activeCompany = savedState.currentBrief?.client_company || savedState.currentBrief?.company_name || selectedCompany
+      goToDisposition(savedState.currentCallId, activeCompany)
+    } else if (savedState.stage === 'call' && savedState.currentCallId) {
+      client
+        ?.connect({ connection_url: `${API_URL}/webrtc/offer?call_id=${encodeURIComponent(savedState.currentCallId)}` })
+        .catch(console.error)
+    }
   }, [])
 
   const prevConnected = useRef(false)
@@ -343,51 +486,116 @@ function VoiceApp() {
       setAgentState('idle')
       if (prevConnected.current && currentCallId) {
         // Browser call just ended: move to the disposition view right away.
-        // The pending row (transcript + basics) is usually already there by
-        // the time we ask, so this resolves almost instantly; the AI
-        // summary catches up a few seconds later via the polling loop.
-        goToDisposition(currentCallId)
+        const activeCompany = currentBrief?.client_company || currentBrief?.company_name || selectedCompany
+        goToDisposition(currentCallId, activeCompany)
       }
     }
     prevConnected.current = isConnected
-  }, [isConnected, isConnecting, currentCallId, goToDisposition])
+  }, [isConnected, isConnecting, currentCallId, currentBrief, selectedCompany, goToDisposition])
 
-  // Dialing-poll: while the phone call is active, check listCalls once every 12 seconds
-  // quietly to see if the call has ended on the carrier network.
+  // Real-time call tracking: uses Server-Sent Events (SSE) for instant 0ms push
+  // notifications on call disconnect and summary arrival. Scoped to currentCallId
+  // so the connection is persistent and not torn down during stage transitions.
   useEffect(() => {
-    if (stage !== 'dialing' || !currentCallId) return
+    if (!currentCallId) return
     let cancelled = false
     const callId = currentCallId
-    const poll = async () => {
-      await new Promise(r => setTimeout(r, 8000))
-      while (!cancelled) {
-        try {
-          const recentCalls = await listCalls(10)
-          const foundCall = recentCalls.find(c => c.call_id === callId)
-          // Only move to disposition if we found the call AND it has an ended_at timestamp
-          // (which means it has actually ended and been recorded by the backend)
-          if (foundCall && foundCall.ended_at && !cancelled) {
-            goToDisposition(callId)
-            return
-          }
-        } catch (e) {
-          console.error('Dialing poll error', e)
+    const activeCompany = currentBrief?.client_company || currentBrief?.company_name || selectedCompany
+
+    // Instant 0ms push via Server-Sent Events (SSE)
+    const unsubscribe = subscribeToCallEvents(
+      callId,
+      (event) => {
+        if (cancelled) return
+        if (event.type === 'CALL_CONNECTED') {
+          setTelephonyConnected(true)
+        } else if (event.type === 'CALL_DISCONNECTED') {
+          setTelephonyConnected(false)
+          goToDisposition(callId, activeCompany)
+        } else if (event.type === 'SUMMARY_READY' && event.insights) {
+          setInsights(event.insights)
+          setSummaryPending(false)
+          setLoadingInsights(false)
+          fetchCalls(activeCompany)
         }
-        await new Promise(r => setTimeout(r, 12000))
-      }
+      },
+      activeCompany || undefined
+    )
+
+    return () => {
+      cancelled = true
+      unsubscribe()
     }
-    poll()
-    return () => { cancelled = true }
-  }, [stage, currentCallId, goToDisposition])
+  }, [currentCallId, currentBrief, selectedCompany, goToDisposition, fetchCalls])
+
+  // Active polling retry loop for disposition screen summary (polls up to 3 times over 9s)
+  useEffect(() => {
+    if (stage !== 'disposition' || !currentCallId || !summaryPending) return
+    let cancelled = false
+    const callId = currentCallId
+    const activeCompany = currentBrief?.client_company || currentBrief?.company_name || selectedCompany
+
+    let pollCount = 0
+    const interval = setInterval(async () => {
+      if (cancelled) return
+      pollCount++
+      try {
+        const callData = await getCallInsights(callId, activeCompany || undefined)
+        if (callData && (callData.outcome || callData.ai_summary) && !cancelled) {
+          setInsights(callData)
+          setSummaryPending(false)
+          setLoadingInsights(false)
+          fetchCalls(activeCompany)
+          clearInterval(interval)
+          return
+        }
+      } catch {
+        // Silently ignore during active poll retry
+      }
+
+      // After 3 retries (9 seconds), if still pending or call disconnected early, resolve gracefully
+      if (pollCount >= 3 && !cancelled) {
+        clearInterval(interval)
+        setSummaryPending(false)
+        setLoadingInsights(false)
+        setInsights(prev => ({
+          call_id: callId,
+          ...(prev || {}),
+          outcome: prev?.outcome || 'Call interrupted',
+          ai_summary: prev?.ai_summary || {
+            summary: 'Call disconnected or ended before conversation started.',
+            key_points: [],
+            key_highlights: [],
+            prospect_sentiment: 'neutral',
+            outcome: 'Call interrupted',
+          },
+          summary_pending: false,
+        } as CallInsights))
+      }
+    }, 3000)
+
+    return () => {
+      cancelled = true
+      clearInterval(interval)
+    }
+  }, [stage, currentCallId, summaryPending, currentBrief, selectedCompany, fetchCalls])
 
   // ── Live transcript scroll ────────────────────────────────────────────────
-  // Auto-scroll the transcript container only (not the whole page)
+  // Smart auto-scroll: only scrolls if the user is already at/near the bottom,
+  // without fighting manual scroll when the user scrolls up.
+
+  const handleTranscriptScroll = useCallback(() => {
+    const container = transcriptContainerRef.current
+    if (!container) return
+    const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight
+    userScrolledUpRef.current = distanceFromBottom > 60
+  }, [])
 
   useEffect(() => {
-    if (transcriptEndRef.current) {
-      transcriptEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-    }
-  }, [messages])
+    const container = transcriptContainerRef.current
+    if (!container || userScrolledUpRef.current) return
+    container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' })
+  }, [transcript])
 
   // ── Render ────────────────────────────────────────────────────────────────
 
@@ -414,19 +622,64 @@ function VoiceApp() {
           <img src="/logo.svg" alt="Colca AI" className="nav-logo" />
         </div>
 
-        {!viewingHistory && !viewingLead && (
-          <nav className="stage-nav">
-            <StageStep label="Brief" active={stage === 'brief'} done={stage !== 'brief'} />
-            <span className="stage-sep">/</span>
-            <StageStep
-              label={stage === 'dialing' ? 'Dialing' : 'On the line'}
-              active={stage === 'call' || stage === 'dialing'}
-              done={stage === 'disposition'}
-            />
-            <span className="stage-sep">/</span>
-            <StageStep label="Disposition" active={stage === 'disposition'} done={false} />
-          </nav>
-        )}
+          <div className="nav-mode-switcher">
+            <button
+              className={`nav-mode-tab ${appMode === 'single_call' ? 'active' : ''}`}
+              onClick={() => {
+                setAppMode('single_call')
+                setSelectedId(null)
+                setSelectedLeadPhone(null)
+              }}
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
+              </svg>
+              Quick Call
+            </button>
+            <button
+              className={`nav-mode-tab ${appMode === 'campaigns' ? 'active' : ''}`}
+              onClick={() => {
+                setAppMode('campaigns')
+                setSelectedId(null)
+                setSelectedLeadPhone(null)
+              }}
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <rect x="2" y="3" width="20" height="14" rx="2" ry="2" />
+                <line x1="8" y1="21" x2="16" y2="21" />
+                <line x1="12" y1="17" x2="12" y2="21" />
+              </svg>
+              Campaigns
+            </button>
+            <button
+              className={`nav-mode-tab ${appMode === 'knowledge_base' ? 'active' : ''}`}
+              onClick={() => {
+                setAppMode('knowledge_base')
+                setSelectedId(null)
+                setSelectedLeadPhone(null)
+              }}
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+                <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+              </svg>
+              Knowledge Base
+            </button>
+          </div>
+
+          {!viewingHistory && !viewingLead && appMode === 'single_call' && (
+            <nav className="stage-nav">
+              <StageStep label="Brief" active={stage === 'brief'} done={stage !== 'brief'} />
+              <span className="stage-sep">/</span>
+              <StageStep
+                label={stage === 'dialing' ? 'Dialing' : 'On the line'}
+                active={stage === 'call' || stage === 'dialing'}
+                done={stage === 'disposition'}
+              />
+              <span className="stage-sep">/</span>
+              <StageStep label="Disposition" active={stage === 'disposition'} done={false} />
+            </nav>
+          )}
 
         <div className="nav-actions">
           {isConnected && (
@@ -450,6 +703,7 @@ function VoiceApp() {
           calls={calls}
           selectedId={selectedId}
           sidebarOpen={sidebarOpen}
+          companyName={selectedCompany}
           onSelect={viewHistoricalCall}
           onDelete={handleDeleteCall}
           onSelectLead={viewLeadDashboard}
@@ -474,6 +728,7 @@ function VoiceApp() {
                 onBack={clearLeadSelection}
                 onSelectCall={viewHistoricalCall}
                 onNewCall={startNewCallForLead}
+                onDeleteCall={handleDeleteCall}
               />
             ) : (
               <div className="disposition-loading-card">
@@ -497,6 +752,30 @@ function VoiceApp() {
               onBack={clearHistorySelection}
               onRetry={() => selectedId && viewHistoricalCall(selectedId)}
             />
+          ) : appMode === 'knowledge_base' ? (
+            <KnowledgeBaseView
+              activeCompany={selectedCompany || botConfig.client_company || 'Nimesa'}
+              onCompanyChange={(comp) => {
+                setSelectedCompany(comp)
+                setBotConfig(prev => ({ ...prev, client_company: comp }))
+              }}
+              onPersonaExtracted={(extracted) => {
+                setBotConfig(prev => ({
+                  ...prev,
+                  value_proposition: extracted.value_proposition || prev.value_proposition,
+                  primary_outcome: extracted.primary_outcome || prev.primary_outcome,
+                  pain_points: extracted.pain_points || prev.pain_points,
+                }))
+              }}
+              onNavigateToQuickCall={() => setAppMode('single_call')}
+              onNavigateToCampaigns={() => setAppMode('campaigns')}
+            />
+          ) : appMode === 'campaigns' ? (
+            <CampaignDashboard
+              tenantId={selectedCompany || botConfig.client_company || 'default'}
+              botConfig={botConfig}
+              onOpenSingleCall={() => setAppMode('single_call')}
+            />
           ) : stage === 'brief' ? (
             <BriefForm
               onStartBrowser={handleStartBrowser}
@@ -504,9 +783,15 @@ function VoiceApp() {
               starting={starting}
               error={startError}
               initialLead={prefillLead}
+              onCompanyChange={setSelectedCompany}
+              onBotConfigChange={(cfg) => {
+                setBotConfig(cfg)
+                if (cfg.client_company) setSelectedCompany(cfg.client_company)
+              }}
+              onNavigateToKnowledgeBase={() => setAppMode('knowledge_base')}
             />
           ) : stage === 'dialing' ? (
-            <DialingView brief={currentBrief} onHangup={handleHangup} hangingUp={hangingUp} />
+            <DialingView brief={currentBrief} onHangup={handleHangup} hangingUp={hangingUp} connected={telephonyConnected} />
           ) : stage === 'disposition' ? (
             loadingInsights && !insights ? (
               <PostCallWrappingView brief={currentBrief} />
@@ -611,30 +896,16 @@ function VoiceApp() {
                 )}
               </PipecatClientMicToggle>
 
-              {messages.length > 0 && (
+              {transcript.length > 0 && (
                 <section className="transcript">
                   <div className="transcript-label">Live transcript</div>
-                  <div className="transcript-body">
-                    {messages.map((msg, i) => {
+                  <div className="transcript-body" ref={transcriptContainerRef} onScroll={handleTranscriptScroll}>
+                    {transcript.map((msg, i) => {
                       const isUser = msg.role === 'user'
                       return (
-                        <div key={`${msg.createdAt}-${i}`} className={`turn ${isUser ? 'user' : 'bot'}`}>
+                        <div key={`${msg.timestamp}-${i}`} className={`turn ${isUser ? 'user' : 'bot'}`}>
                           <span className="turn-role">{isUser ? 'You' : 'AI'}</span>
-                          <span className="turn-text">
-                            {msg.parts?.map((part, j) => {
-                              const t = part.text
-                              if (t != null && typeof t === 'object' && 'spoken' in t) {
-                                const bot = t as BotOutputText
-                                return (
-                                  <span key={j}>
-                                    {bot.spoken}
-                                    {bot.unspoken && <span className="unspoken">{bot.unspoken}</span>}
-                                  </span>
-                                )
-                              }
-                              return <span key={j}>{t as React.ReactNode}</span>
-                            })}
-                          </span>
+                          <span className="turn-text">{msg.content}</span>
                         </div>
                       )
                     })}
@@ -656,28 +927,42 @@ function DialingView({
   brief,
   onHangup,
   hangingUp,
+  connected,
 }: {
   brief: LeadBrief | null
   onHangup: () => void
   hangingUp: boolean
+  connected?: boolean
 }) {
   return (
     <div className="dialing-view">
       <div className="dialing-ring">
         <PhoneRingIcon />
       </div>
-      <h1 className="brief-heading">Calling {brief?.phone_number || 'the lead'}…</h1>
+      <h1 className="brief-heading">
+        {connected
+          ? `Connected · In progress`
+          : `Calling ${brief?.phone_number || 'the lead'}…`}
+      </h1>
       <p className="hint" style={{ maxWidth: 380 }}>
-        Vobiz is placing the call. Once answered, the agent talks directly over the phone line.
+        {connected
+          ? 'The agent is currently talking directly with the lead over the phone line.'
+          : 'Vobiz is placing the call. Once answered, the agent talks directly over the phone line.'}
       </p>
       {brief && (
         <div className="call-meta">
           <span className="call-item-led">
-            <span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: 'var(--indigo)', boxShadow: '0 0 8px var(--indigo)' }} />
+            <span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: connected ? '#10b981' : 'var(--indigo)', boxShadow: connected ? '0 0 8px #10b981' : '0 0 8px var(--indigo)' }} />
           </span>
           <span className="call-meta-name">{brief.lead_name}</span>
           <span className="call-meta-sep">·</span>
           <span className="call-meta-num">{brief.company_name}</span>
+          {brief.phone_number && (
+            <>
+              <span className="call-meta-sep">·</span>
+              <span className="call-meta-num">{brief.phone_number}</span>
+            </>
+          )}
         </div>
       )}
       <button className="btn-outline" onClick={onHangup} disabled={hangingUp}>
@@ -760,7 +1045,7 @@ function HistoricalView({
           <p className="hint">Fetching transcript and AI summary from server.</p>
         </div>
       ) : insights ? (
-        <DispositionPanel insights={insights} summaryPending={!insights.outcome} onNewCall={onBack} />
+        <DispositionPanel insights={insights} summaryPending={insights.summary_pending} onNewCall={onBack} />
       ) : (
         <div className="disposition-loading-card">
           <h2 className="brief-heading" style={{ fontSize: 18, color: 'var(--amber)' }}>

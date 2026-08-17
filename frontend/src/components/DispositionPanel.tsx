@@ -1,8 +1,14 @@
 import { Card, CardContent, DataList } from '@pipecat-ai/voice-ui-kit'
-import type { CallInsights } from '../api'
+import type { AiSummary, CallInsights } from '../api'
 import { dispositionStyle } from '../disposition'
 
-function formatDuration(startedAt: string, endedAt: string): string {
+function formatDuration(startedAt?: string | null, endedAt?: string | null, durationSecs?: number | null): string {
+  if (typeof durationSecs === 'number' && durationSecs > 0) {
+    const m = Math.floor(durationSecs / 60)
+    const s = durationSecs % 60
+    return `${m}m ${s.toString().padStart(2, '0')}s`
+  }
+  if (!startedAt || !endedAt) return '—'
   const ms = new Date(endedAt).getTime() - new Date(startedAt).getTime()
   if (!Number.isFinite(ms) || ms < 0) return '—'
   const totalSec = Math.round(ms / 1000)
@@ -21,18 +27,24 @@ interface DispositionPanelProps {
 }
 
 export default function DispositionPanel({ insights, onNewCall, summaryPending }: DispositionPanelProps) {
-  const style = dispositionStyle(insights.outcome)
+  const summary: AiSummary | null = insights.ai_summary || (insights as any).summary || null
+  const isPending = (summaryPending ?? insights.summary_pending) && !insights.outcome && !summary
+  const style = dispositionStyle(insights.outcome || (isPending ? undefined : 'Call interrupted'))
   const lead = insights.lead_context
-  const summary = insights.ai_summary
 
   const data: Record<string, string> = {
     Lead: lead?.lead_name || '—',
-    Company: lead?.company_name || '—',
+    Company: (lead?.company_name && lead.company_name !== 'your company') ? lead.company_name : '—',
     Line: insights.phone_number || '—',
-    Duration: formatDuration(insights.started_at, insights.ended_at),
-    Sentiment: summaryPending ? '—' : summary?.lead_sentiment || '—',
+    Duration: formatDuration(insights.started_at, insights.ended_at, insights.call_duration_secs),
+    Sentiment: isPending ? '—' : summary?.lead_sentiment || '—',
   }
-  if (!summaryPending && summary?.meeting_time) data['Meeting time'] = summary.meeting_time
+  if (!isPending && summary?.meeting_time) data['Meeting time'] = summary.meeting_time
+
+  const transcriptLines = (insights.transcript || '')
+    .split('\n')
+    .map(l => l.trim())
+    .filter(Boolean)
 
   return (
     <div className="disposition-view">
@@ -45,10 +57,10 @@ export default function DispositionPanel({ insights, onNewCall, summaryPending }
           className="disposition-badge"
           style={{ color: style.fg, background: style.bg, border: `1px solid ${style.border}` }}
         >
-          {summaryPending ? <SmallSpinner /> : (
+          {isPending ? <SmallSpinner /> : (
             <span className="dot" style={{ background: style.dot, color: style.dot }} />
           )}
-          {summaryPending ? 'Generating summary…' : style.label}
+          {isPending ? 'Generating summary…' : style.label}
         </span>
       </div>
 
@@ -61,30 +73,30 @@ export default function DispositionPanel({ insights, onNewCall, summaryPending }
 
           <div className="disposition-section">
             <div className="disposition-section-label">Summary</div>
-            {summaryPending ? (
+            {isPending ? (
               <SkeletonLines lines={3} />
             ) : (
               <p className="disposition-summary">{summary?.summary || 'No summary available.'}</p>
             )}
           </div>
 
-          {summaryPending ? (
+          {isPending ? (
             <div className="disposition-section">
               <div className="disposition-section-label">Key highlights</div>
               <SkeletonLines lines={2} />
             </div>
-          ) : summary?.key_highlights?.length > 0 && (
+          ) : summary?.key_highlights?.length ? (
             <div className="disposition-section">
               <div className="disposition-section-label">Key highlights</div>
               <div className="highlight-list">
-                {summary.key_highlights.map((h, i) => (
+                {summary.key_highlights.map((h: string, i: number) => (
                   <div key={i} className="highlight-item">{h}</div>
                 ))}
               </div>
             </div>
-          )}
+          ) : null}
 
-          {!summaryPending && summary?.next_steps && (
+          {!isPending && summary?.next_steps && (
             <div className="disposition-section">
               <div className="disposition-section-label">Next steps</div>
               <p className="disposition-summary">{summary.next_steps}</p>
@@ -93,18 +105,30 @@ export default function DispositionPanel({ insights, onNewCall, summaryPending }
 
           <div className="disposition-section">
             <div className="disposition-section-label">Transcript</div>
-            <div className="transcript-body" style={{ maxHeight: 320 }}>
-              {insights.transcript.split('\n').filter(Boolean).map((line, i) => {
-                const [role, ...rest] = line.split(':')
-                const isUser = role.trim().toLowerCase() === 'user'
-                return (
-                  <div key={i} className={`turn ${isUser ? 'user' : 'bot'}`}>
-                    <span className="turn-role">{isUser ? 'You' : 'AI'}</span>
-                    <span className="turn-text">{rest.join(':').trim()}</span>
-                  </div>
-                )
-              })}
-            </div>
+            {transcriptLines.length === 0 ? (
+              <p className="hint" style={{ padding: '8px 0' }}>No transcript recorded for this call.</p>
+            ) : (
+              <div className="transcript-body" style={{ maxHeight: 320 }}>
+                {transcriptLines.map((line, i) => {
+                  const colonIdx = line.indexOf(':')
+                  let isUser = false
+                  let role = 'AI'
+                  let text = line
+                  if (colonIdx !== -1) {
+                    const rolePart = line.slice(0, colonIdx).trim().toLowerCase()
+                    isUser = rolePart === 'user' || rolePart === 'lead' || rolePart === 'prospect' || rolePart === 'you'
+                    role = isUser ? 'You' : 'AI'
+                    text = line.slice(colonIdx + 1).trim()
+                  }
+                  return (
+                    <div key={i} className={`turn ${isUser ? 'user' : 'bot'}`}>
+                      <span className="turn-role">{role}</span>
+                      <span className="turn-text">{text}</span>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
           </div>
         </CardContent>
       </Card>
