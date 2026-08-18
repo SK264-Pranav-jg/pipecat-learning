@@ -511,7 +511,15 @@ function VoiceApp({ onRecreateClient }: { onRecreateClient: () => void }) {
           setTelephonyConnected(true)
         } else if (event.type === 'CALL_DISCONNECTED') {
           setTelephonyConnected(false)
-          goToDisposition(callId, activeCompany)
+          if (event.insights) {
+            setStage('disposition')
+            setInsights(event.insights)
+            setSummaryPending(false)
+            setLoadingInsights(false)
+            fetchCalls(activeCompany)
+          } else {
+            goToDisposition(callId, activeCompany)
+          }
         } else if (event.type === 'SUMMARY_READY' && event.insights) {
           setInsights(event.insights)
           setSummaryPending(false)

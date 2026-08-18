@@ -8,6 +8,7 @@ leaking until its TTL expires.
 
 import json
 import logging
+from typing import Any
 
 import aiohttp
 from redis.asyncio import Redis
@@ -35,13 +36,14 @@ async def place_call(
     tenant_id: str,
     to_number: str,
     answer_url: str,
+    hangup_url: str | None = None,
     from_number: str | None = None,
 ) -> dict:
     """Acquire a call slot, place the call via Vobiz REST, release the slot on failure.
 
     On success, the slot stays held — it transfers to the running
     PipelineWorker's heartbeat once `/ws` connects and is released by
-    `call_session.py`'s `on_pipeline_finished` handler.
+    `call_session.py`'s `on_pipeline_finished` handler or the `/vobiz/hangup` callback.
     """
     scope = default_scope_resolver(tenant_id)
     granted = await acquire_call_slot(redis, call_id, scope)
@@ -49,7 +51,13 @@ async def place_call(
         raise NoCallSlotAvailable("All lines are busy right now. Please try again shortly.")
 
     try:
-        return await trigger_outbound_call(session, to_number, answer_url, from_number)
+        return await trigger_outbound_call(
+            session=session,
+            to_number=to_number,
+            answer_url=answer_url,
+            hangup_url=hangup_url,
+            from_number=from_number,
+        )
     except Exception:
         await release_call_slot(redis, call_id, scope)
         raise
@@ -59,6 +67,7 @@ async def trigger_outbound_call(
     session: aiohttp.ClientSession,
     to_number: str,
     answer_url: str,
+    hangup_url: str | None = None,
     from_number: str | None = None,
 ) -> dict:
     """Place an outbound call via Vobiz's REST API.
@@ -80,14 +89,18 @@ async def trigger_outbound_call(
         "X-Auth-ID": auth_id,
         "X-Auth-Token": auth_token,
     }
-    payload = {
+    payload: dict[str, Any] = {
         "to": to_number,
         "from": caller_id,
         "answer_url": answer_url,
         "answer_method": "POST",
     }
 
-    logger.info(f"[vobiz] Initiating call to={to_number} from={caller_id} answer_url={answer_url}")
+    if hangup_url:
+        payload["hangup_url"] = hangup_url
+        payload["hangup_method"] = "POST"
+
+    logger.info(f"[vobiz] Initiating call to={to_number} from={caller_id} answer_url={answer_url} hangup_url={hangup_url}")
     try:
         async with session.post(url, headers=headers, json=payload) as resp:
             text = await resp.text()

@@ -206,7 +206,12 @@ async def list_campaigns(tenant: Tenant = Depends(get_tenant), db: AsyncSession 
 
 @router.get("/campaigns/{campaign_id}")
 async def get_campaign(campaign_id: str, tenant: Tenant = Depends(get_tenant), db: AsyncSession = Depends(get_db)):
-    campaign = await db.get(Campaign, campaign_id)
+    try:
+        c_uuid = uuid.UUID(campaign_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid campaign ID")
+
+    campaign = await db.get(Campaign, c_uuid)
     if campaign is None or campaign.tenant_id != tenant.id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found")
 
@@ -224,7 +229,12 @@ async def get_campaign(campaign_id: str, tenant: Tenant = Depends(get_tenant), d
 async def start_campaign_endpoint(
     campaign_id: str, concurrency: int = 3, tenant: Tenant = Depends(get_tenant), db: AsyncSession = Depends(get_db)
 ):
-    campaign = await db.get(Campaign, campaign_id)
+    try:
+        c_uuid = uuid.UUID(campaign_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid campaign ID")
+
+    campaign = await db.get(Campaign, c_uuid)
     if campaign is None or campaign.tenant_id != tenant.id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found")
     await campaign_scheduler.start_campaign(campaign_id, concurrency)
@@ -233,7 +243,12 @@ async def start_campaign_endpoint(
 
 @router.post("/campaigns/{campaign_id}/pause")
 async def pause_campaign_endpoint(campaign_id: str, tenant: Tenant = Depends(get_tenant), db: AsyncSession = Depends(get_db)):
-    campaign = await db.get(Campaign, campaign_id)
+    try:
+        c_uuid = uuid.UUID(campaign_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid campaign ID")
+
+    campaign = await db.get(Campaign, c_uuid)
     if campaign is None or campaign.tenant_id != tenant.id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found")
     await campaign_scheduler.pause_campaign(campaign_id)
@@ -244,7 +259,12 @@ async def pause_campaign_endpoint(campaign_id: str, tenant: Tenant = Depends(get
 async def resume_campaign_endpoint(
     campaign_id: str, concurrency: int = 3, tenant: Tenant = Depends(get_tenant), db: AsyncSession = Depends(get_db)
 ):
-    campaign = await db.get(Campaign, campaign_id)
+    try:
+        c_uuid = uuid.UUID(campaign_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid campaign ID")
+
+    campaign = await db.get(Campaign, c_uuid)
     if campaign is None or campaign.tenant_id != tenant.id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found")
     await campaign_scheduler.resume_campaign(campaign_id, concurrency)
@@ -253,7 +273,12 @@ async def resume_campaign_endpoint(
 
 @router.post("/campaigns/{campaign_id}/stop")
 async def stop_campaign_endpoint(campaign_id: str, tenant: Tenant = Depends(get_tenant), db: AsyncSession = Depends(get_db)):
-    campaign = await db.get(Campaign, campaign_id)
+    try:
+        c_uuid = uuid.UUID(campaign_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid campaign ID")
+
+    campaign = await db.get(Campaign, c_uuid)
     if campaign is None or campaign.tenant_id != tenant.id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found")
     await campaign_scheduler.stop_campaign(campaign_id)
@@ -278,7 +303,12 @@ async def export_campaign_csv(campaign_id: str, tenant_id: str | None = None, ap
     if not BACKEND_API_KEY or not hmac.compare_digest(api_key or "", BACKEND_API_KEY):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key")
 
-    campaign = await db.get(Campaign, campaign_id)
+    try:
+        c_uuid = uuid.UUID(campaign_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid campaign ID")
+
+    campaign = await db.get(Campaign, c_uuid)
     if campaign is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found")
 
@@ -310,7 +340,12 @@ async def campaign_events(campaign_id: str, api_key: str | None = None, db: Asyn
     if not BACKEND_API_KEY or not hmac.compare_digest(api_key or "", BACKEND_API_KEY):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key")
 
-    campaign = await db.get(Campaign, campaign_id)
+    try:
+        c_uuid = uuid.UUID(campaign_id)
+    except ValueError:
+        c_uuid = None
+
+    campaign = await db.get(Campaign, c_uuid) if c_uuid else None
     initial_event = None
     if campaign is not None:
         active_calls = await _active_calls_for_campaign(db, campaign.id)

@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pipecat.workers.runner import WorkerRunner
 
-from backend.server.routers import calls, campaigns, companies, kb, leads, vobiz, webrtc
+from backend.server.routers import calls, campaigns, companies, enrichment, kb, leads, vobiz, webrtc
 from backend.services import campaign_scheduler
 from backend.services.redis_client import close_redis, get_redis
 
@@ -82,6 +82,7 @@ app.include_router(companies.router)
 app.include_router(kb.router)
 app.include_router(campaigns.router)
 app.include_router(leads.router)
+app.include_router(enrichment.router)
 
 
 if __name__ == "__main__":

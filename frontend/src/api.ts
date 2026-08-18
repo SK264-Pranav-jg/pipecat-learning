@@ -293,6 +293,9 @@ export interface CallEvent {
   started_at?: string
   ended_at?: string
   tenant_id?: string
+  telco_status?: string
+  telco_code?: string
+  outcome?: Disposition
 }
 
 /**
@@ -478,6 +481,8 @@ export interface CampaignEvent {
   phone_number?: string
   outcome?: string
   sentiment?: string
+  telco_status?: string
+  telco_code?: string
   call_duration_secs?: number
   started_at?: string
   ended_at?: string

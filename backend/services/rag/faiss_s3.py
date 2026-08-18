@@ -12,6 +12,7 @@ FAISS itself has no native S3 support.
 """
 
 import asyncio
+import io
 import tempfile
 from pathlib import Path
 
@@ -33,6 +34,26 @@ from backend.services.rag.base import IngestResult, RAGBackend
 _INDEX_NAME = "index"
 
 
+def extract_text_from_file(filename: str, content: bytes) -> str:
+    """Extract plain text from uploaded files (.pdf, .txt, .md, etc.)."""
+    lower_name = filename.lower()
+    if lower_name.endswith(".pdf"):
+        try:
+            import pypdf
+
+            reader = pypdf.PdfReader(io.BytesIO(content))
+            pages = [page.extract_text() or "" for page in reader.pages]
+            return "\n\n".join(p for p in pages if p.strip())
+        except Exception:
+            pass
+
+    # Fallback to UTF-8 / latin-1 decoding
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError:
+        return content.decode("latin-1", errors="ignore")
+
+
 def _boto_kwargs() -> dict:
     kwargs = {
         "aws_access_key_id": AWS_ACCESS_KEY_ID or None,
@@ -50,8 +71,10 @@ def _s3_index_prefix(tenant_slug: str) -> str:
 
 class FaissS3Backend(RAGBackend):
     def __init__(self):
-        self._s3 = boto3.client("s3", **_boto_kwargs())
-        self._embeddings = BedrockEmbeddings(model_id=EMBEDDING_MODEL_ID, region_name=AWS_REGION)
+        boto_kw = _boto_kwargs()
+        self._s3 = boto3.client("s3", **boto_kw)
+        self._bedrock_client = boto3.client("bedrock-runtime", **boto_kw)
+        self._embeddings = BedrockEmbeddings(client=self._bedrock_client, model_id=EMBEDDING_MODEL_ID)
         self._splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=150)
 
     def _download_index(self, tenant_slug: str, local_dir: Path) -> FAISS | None:
@@ -88,7 +111,7 @@ class FaissS3Backend(RAGBackend):
         if not S3_BUCKET:
             return IngestResult(status="failed", detail="S3_BUCKET not configured")
 
-        text = content.decode("utf-8", errors="ignore")
+        text = extract_text_from_file(filename, content)
         chunks = self._splitter.split_text(text)
         if not chunks:
             return IngestResult(status="failed", detail="Document produced no extractable text")

@@ -17,11 +17,6 @@ EMBEDDING_MODEL_ID=os.getenv("EMBEDDING_MODEL_ID","amazon.titan-embed-text-v2:0"
 # Main model ID 
 MAIN_MODEL_ID: str = os.getenv("MAIN_MODEL_ID", "qwen.qwen3-32b-v1:0")
 
-# cartesia configs
-CARTESIA_API_KEY = os.getenv("CARTESIA_API_KEY", "")
-CARTESIA_VOICE_ID = os.getenv("CARTESIA_VOICE_ID", "79a4250f-2177-4f18-a407-47b407086827")
-CARTESIA_MODEL = os.getenv("CARTESIA_MODEL", "sonic-3.5")
-
 # Postgres URL
 POSTGRES_URL=os.getenv("POSTGRES_URL","")
 
@@ -65,8 +60,8 @@ def get_public_url() -> str:
 # ── STT & TTS Provider Selection ──────────────────────────────────────────────
 # Supported STT_PROVIDER options: "cartesia", "elevenlabs", "sarvam"
 # Supported TTS_PROVIDER options: "cartesia", "elevenlabs", "sarvam"
-STT_PROVIDER: str = os.getenv("STT_PROVIDER", "cartesia").lower().strip()
-TTS_PROVIDER: str = os.getenv("TTS_PROVIDER", "cartesia").lower().strip()
+STT_PROVIDER: str = os.getenv("STT_PROVIDER", "elevenlabs").lower().strip()
+TTS_PROVIDER: str = os.getenv("TTS_PROVIDER", "elevenlabs").lower().strip()
 
 # eleven labs configs
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")

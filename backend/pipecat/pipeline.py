@@ -75,8 +75,7 @@ def _build_stt():
     if STT_PROVIDER == "sarvam":
         return SarvamSTTService(
             api_key=SARVAM_API_KEY,
-            settings=SarvamSTTSettings(language=Language.EN_IN),
-            model="saaras:v3",
+            settings=SarvamSTTSettings(language=Language.EN_IN, model="saaras:v3"),
         )
     # default: cartesia
     return CartesiaSTTService(
@@ -85,22 +84,27 @@ def _build_stt():
     )
 
 
-def _build_tts():
+def _build_tts(persona: dict | None = None):
+    voice_override = persona.get("voice_id") if persona else None
+
     if TTS_PROVIDER == "sarvam":
+        voice = voice_override or "priya"
         return SarvamTTSService(
             api_key=SARVAM_API_KEY,
             text_aggregation_mode=TextAggregationMode.SENTENCE,
-            settings=SarvamTTSSettings(model="bulbul:v3", language=Language.EN_IN, pace=1.1, voice="priya"),
+            settings=SarvamTTSSettings(model="bulbul:v3", language=Language.EN_IN, pace=1.1, voice=voice),
         )
     if TTS_PROVIDER == "elevenlabs":
+        voice = voice_override or ELEVENLABS_VOICE_ID or "ZUrEGyu8GFMwnHbvLhv2"
         return ElevenLabsTTSService(
             api_key=ELEVENLABS_API_KEY,
-            settings=ElevenLabsTTSSettings(model="eleven_v3", voice=ELEVENLABS_VOICE_ID, speed=1.1),
+            settings=ElevenLabsTTSSettings(model="eleven_flash_v2_5", voice=voice, speed=1.1),
         )
     # default: cartesia
+    voice_id = voice_override or CARTESIA_VOICE_ID
     return CartesiaTTSService(
         api_key=CARTESIA_API_KEY,
-        voice_id=CARTESIA_VOICE_ID,
+        voice_id=voice_id,
         text_aggregation_mode=TextAggregationMode.SENTENCE,
         settings=CartesiaTTSSettings(model=CARTESIA_MODEL, generation_config=GenerationConfig(speed=1.1)),
     )
@@ -116,7 +120,7 @@ def build_pipeline(
     by the turn-stopped handlers below — read it from `on_pipeline_finished`.
     """
     stt = _build_stt()
-    tts = _build_tts()
+    tts = _build_tts(persona)
 
     llm = AWSBedrockLLMService(
         aws_access_key=AWS_ACCESS_KEY_ID,

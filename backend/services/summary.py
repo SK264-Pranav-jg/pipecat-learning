@@ -17,6 +17,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.aws.llm import AWSBedrockLLMService, AWSBedrockLLMSettings
 from sqlalchemy import select
 
+import uuid
 from backend.core.config import (
     AWS_ACCESS_KEY_ID,
     AWS_REGION,
@@ -24,7 +25,7 @@ from backend.core.config import (
     AWS_SESSION_TOKEN,
     MAIN_MODEL_ID,
 )
-from backend.db.models import Call, CampaignLead
+from backend.db.models import Call, Campaign, CampaignLead
 from backend.db.session import async_session_factory
 from backend.services.pubsub import call_channel, campaign_channel, publish_event
 from backend.services.redis_client import get_redis
@@ -94,8 +95,9 @@ def _fallback_summary(reason: str) -> dict:
 
 
 async def generate_and_persist_summary(call_id: str, campaign_lead_id: str | None = None) -> None:
+    call_uuid = uuid.UUID(call_id) if isinstance(call_id, str) else call_id
     async with async_session_factory() as db:
-        call = await db.scalar(select(Call).where(Call.id == call_id))
+        call = await db.scalar(select(Call).where(Call.id == call_uuid))
         if call is None:
             logger.warning(f"[summary] call_id={call_id} not found, skipping")
             return
@@ -119,10 +121,10 @@ async def generate_and_persist_summary(call_id: str, campaign_lead_id: str | Non
         redis = get_redis()
         await publish_event(
             redis,
-            call_channel(call_id),
+            call_channel(str(call_uuid)),
             {
                 "type": "SUMMARY_READY",
-                "call_id": call_id,
+                "call_id": str(call_uuid),
                 "insights": {
                     "call_id": str(call.id),
                     "tenant_id": str(call.tenant_id),
@@ -140,14 +142,39 @@ async def generate_and_persist_summary(call_id: str, campaign_lead_id: str | Non
         )
 
         if campaign_lead_id:
-            lead = await db.scalar(select(CampaignLead).where(CampaignLead.id == campaign_lead_id))
+            lead_uuid = uuid.UUID(campaign_lead_id) if isinstance(campaign_lead_id, str) else campaign_lead_id
+            lead = await db.scalar(select(CampaignLead).where(CampaignLead.id == lead_uuid))
             if lead is not None:
                 lead.call_status = "completed"
                 lead.outcome = call.outcome
                 lead.sentiment = call.sentiment
                 lead.call_duration_secs = call.call_duration_secs
-                lead.ended_at = call.ended_at
+                lead.ended_at = call.ended_at or datetime.now(timezone.utc)
                 await db.commit()
+
+                # Recalculate campaign counters in DB
+                stats = None
+                campaign = await db.get(Campaign, lead.campaign_id)
+                if campaign is not None:
+                    leads_result = await db.execute(
+                        select(CampaignLead).where(CampaignLead.campaign_id == campaign.id)
+                    )
+                    all_leads = leads_result.scalars().all()
+                    campaign.dialed_leads = sum(1 for l in all_leads if l.call_status != "queued")
+                    campaign.connected_leads = sum(
+                        1 for l in all_leads if l.call_status in ("in_progress", "summarizing", "completed")
+                    )
+                    campaign.completed_leads = sum(1 for l in all_leads if l.call_status == "completed")
+                    campaign.meeting_booked_count = sum(1 for l in all_leads if l.outcome == "Meeting Booked")
+                    await db.commit()
+
+                    stats = {
+                        "total": campaign.total_leads,
+                        "dialed": campaign.dialed_leads,
+                        "connected": campaign.connected_leads,
+                        "completed": campaign.completed_leads,
+                        "meeting_booked": campaign.meeting_booked_count,
+                    }
 
                 await publish_event(
                     redis,
@@ -156,7 +183,7 @@ async def generate_and_persist_summary(call_id: str, campaign_lead_id: str | Non
                         "type": "LEAD_STATUS_CHANGED",
                         "campaign_id": str(lead.campaign_id),
                         "lead_id": str(lead.id),
-                        "call_id": call_id,
+                        "call_id": str(call_uuid),
                         "call_status": "completed",
                         "lead_name": lead.lead_name,
                         "phone_number": lead.phone_number,
@@ -164,5 +191,6 @@ async def generate_and_persist_summary(call_id: str, campaign_lead_id: str | Non
                         "sentiment": lead.sentiment,
                         "call_duration_secs": lead.call_duration_secs,
                         "ended_at": lead.ended_at.isoformat() if lead.ended_at else None,
+                        "stats": stats,
                     },
                 )
