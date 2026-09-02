@@ -7,4 +7,5 @@ requires-python = ">=3.13"
 dependencies = [
     "fastapi[standard]>=0.141.1",
     "pipecat-ai[aws,cartesia,elevenlabs,rnnoise,sarvam,soundfile]>=1.7.0",
+    "redis>=8.1.0",
 ]
