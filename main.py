@@ -1,6 +1,3 @@
-def main():
-    print("Hello from colca-voice-agent!")
-
-
-if __name__ == "__main__":
-    main()
+from pathlib import Path
+BACKEND_DIR = Path(__file__).resolve().parents[0]
+print(BACKEND_DIR)

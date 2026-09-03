@@ -5,7 +5,11 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "boto3>=1.43.56",
     "fastapi[standard]>=0.141.1",
-    "pipecat-ai[aws,cartesia,elevenlabs,rnnoise,sarvam,soundfile]>=1.7.0",
+    "pipecat-ai[aws,cartesia,deepgram,elevenlabs,rnnoise,sarvam,soundfile,websocket]>=1.7.0",
+    "pipecat-vobiz>=0.0.3",
+    "pydub>=0.25.1",
     "redis>=8.1.0",
+    "static-ffmpeg>=3.0",
 ]
