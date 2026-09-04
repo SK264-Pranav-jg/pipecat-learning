@@ -9,6 +9,8 @@ ELEVENLABS_API_KEY= os.getenv("ELEVENLABS_API_KEY")
 SARVAM_API_KEY= os.getenv("SARVAM_API_KEY") 
 CARTESIA_API_KEY= os.getenv("CARTESIA_API_KEY") 
 
+# VOICE ID 
+ELEVENLABS_VOICE_ID= os.getenv("ELEVENLABS_VOICE_ID")
 
 # vobiz credentials 
 VOBIZ_AUTH_ID=""
@@ -22,4 +24,9 @@ AWS_SECRET_ACCESS_KEY= os.getenv("AWS_SECRET_ACCESS_KEY")
 AWS_ACCESS_KEY_ID= os.getenv("AWS_ACCESS_KEY_ID") 
 AWS_REGION= os.getenv("AWS_REGION") 
 
+# Provider Selection 
+STT_PROVIDER = os.getenv("STT_PROVIDER" , "elevenlabs")
+TTS_PROVIDER = os.getenv("TTS_PROVIDER", "elevenlabs")
 
+# MODEL IDS 
+AGENT_MODEL_ID=os.getenv("MAIN_MODEL_ID")

@@ -7,3 +7,6 @@ from typing import Any
 from backend.core import config
 
 
+class AWSConnectionManager: 
+    def __new__(cls) -> Any: 
+        pass 
