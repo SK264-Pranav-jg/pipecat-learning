@@ -12,4 +12,5 @@ dependencies = [
     "pydub>=0.25.1",
     "redis>=8.1.0",
     "static-ffmpeg>=3.0",
+    "structlog>=26.1.0",
 ]

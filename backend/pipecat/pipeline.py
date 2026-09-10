@@ -10,13 +10,14 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair ,
     LLMUserAggregatorParams, 
+    LLMContextFrame , 
 )
 from pipecat.runner.types import RunnerArguments 
 from pipecat.runner.utils import create_transport 
 from pipecat.transports.base_transport import BaseTransport , TransportParams 
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketTransport , FastAPIWebsocketParams 
 from pipecat.transcriptions.language import Language
-from pipecat.frames.frames import LLMMessagesAppendFrame 
+from pipecat.frames.frames import LLMMessagesAppendFrame , TTSSpeakFrame , LLMRunFrame
 
 # rnn filter 
 from pipecat.audio.filters.rnnoise_filter import RNNoiseFilter
@@ -141,6 +142,7 @@ async def build_pipeline(
         logging.info("[pipeline] Sarvam TTS chosen") 
         tts = SarvamTTSService(
             api_key=config.SARVAM_API_KEY, 
+            pause_frame_processing=True, 
             sample_rate=sample_rate, 
             settings=SarvamTTSSettings(
                 model="bubul:v3" , 
@@ -154,6 +156,7 @@ async def build_pipeline(
         logging.info("[pipeline] cartesia tts chosen")
         tts = CartesiaTTSService(
             api_key=config.CARTESIA_API_KEY , 
+            pause_frame_processing=True, 
             sample_rate=sample_rate , 
             model="sonic-3", 
         )
@@ -235,3 +238,49 @@ async def build_pipeline(
         }
 
         await aggregator.push_frame(LLMMessagesAppendFrame([message],run_llm=True))
+
+    @llm.event_handler("on_function_calls_started")
+    async def on_function_calls_started(service , function_calls): 
+        # retrieve message from the context aggregator  
+        messages = user_aggregator.context().get_messages() 
+
+        # Find the most recent user turn
+        last_user_message = ""
+        for msg in reversed(messages):
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                last_user_message = msg.get("content", "")
+                break
+        
+        func_name = function_calls[0].function_name 
+
+
+         # Build an isolated context containing the user turn
+        ack_context = LLMContext(messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Generate a brief, natural filler acknowledgement (under 10 words) "
+                    "letting the user know you are looking up the answer to their request. "
+                    "Only return the phrase itself."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"User asked: '{last_user_message}'. Tool being run: '{func_name}'.",
+            },
+        ])
+
+        # Run the isolated completion and speak it
+        acknowledgement = await service.run_inference(ack_context)
+        if acknowledgement:
+            await tts.queue_frame(TTSSpeakFrame(acknowledgement, append_to_context=False))
+    
+    @transport.event_handler("on_client_connected") 
+    async def on_client_connected(transport , client): 
+        logger.info("Client connected - starting the conversation") 
+        messages.append({
+            "role" : "developer" , 
+            "content" : "Say Hello to the user , and introduce yourself , make it sound human" ,
+        })
+        await worker.queue_frame([LLMRunFrame()])
+        

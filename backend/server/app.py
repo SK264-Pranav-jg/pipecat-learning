@@ -7,6 +7,9 @@ import sys
 
 from backend.core.config import * 
 
+# logger import 
+import structlog
+
 # pipecat import 
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams , FastAPIWebsocketTransport 
 from pipecat.serializers.vobiz import VobizFrameSerializer , parse_vobiz_start 
