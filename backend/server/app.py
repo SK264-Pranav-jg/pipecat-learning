@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import logging 
 import uuid 
 import sys 
+import uvicorn 
 
 from backend.core.config import * 
 

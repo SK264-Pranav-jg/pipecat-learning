@@ -165,7 +165,7 @@ async def build_pipeline(
     else: 
         logging.info("[pipeline] eleven labs tts chosen")
         tts = ElevenLabsTTSService(
-            api_key=config.TTS_PROVIDER , 
+            api_key=config.ELEVENLABS_API_KEY , 
             sample_rate=sample_rate , 
             settings=ElevenLabsTTSSettings(
                 voice=config.ELEVENLABS_VOICE_ID , 
@@ -196,6 +196,7 @@ async def build_pipeline(
             enable_prompt_caching=True,
             # prompt to be added 
             system_instruction="" , 
+            max_tokens=300,
         )
     )
 
@@ -241,6 +242,10 @@ async def build_pipeline(
 
     @llm.event_handler("on_function_calls_started")
     async def on_function_calls_started(service , function_calls): 
+
+        func_name = function_calls[0].function_name 
+        if func_name in ["dynamic_end_call","get_current_datetime"]: 
+            return 
         # retrieve message from the context aggregator  
         messages = user_aggregator.context().get_messages() 
 
@@ -250,9 +255,6 @@ async def build_pipeline(
             if isinstance(msg, dict) and msg.get("role") == "user":
                 last_user_message = msg.get("content", "")
                 break
-        
-        func_name = function_calls[0].function_name 
-
 
          # Build an isolated context containing the user turn
         ack_context = LLMContext(messages=[
@@ -271,16 +273,18 @@ async def build_pipeline(
         ])
 
         # Run the isolated completion and speak it
-        acknowledgement = await service.run_inference(ack_context)
+        acknowledgement = await service.run_inference(ack_context,max_tokens=20)
         if acknowledgement:
             await tts.queue_frame(TTSSpeakFrame(acknowledgement, append_to_context=False))
     
     @transport.event_handler("on_client_connected") 
     async def on_client_connected(transport , client): 
         logger.info("Client connected - starting the conversation") 
-        messages.append({
+        greeting_instruction = {
             "role" : "developer" , 
             "content" : "Say Hello to the user , and introduce yourself , make it sound human" ,
-        })
-        await worker.queue_frame([LLMRunFrame()])
+        }
+        await worker.queue_frames([LLMMessagesAppendFrame([greeting_instruction],run_llm=True)])
+    
+    return worker 
         
