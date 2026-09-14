@@ -13,11 +13,12 @@ CARTESIA_API_KEY= os.getenv("CARTESIA_API_KEY")
 ELEVENLABS_VOICE_ID= os.getenv("ELEVENLABS_VOICE_ID")
 
 # vobiz credentials 
-VOBIZ_AUTH_ID=""
-VOBIZ_AUTH_TOKEN="" 
-VOBIZ_PHONE_NUMBER="" 
-VOBIZ_SAMPLE_RATE=""
-WEBHOOK_URL=""
+VOBIZ_AUTH_ID = os.getenv("VOBIZ_AUTH_ID", "")
+VOBIZ_AUTH_TOKEN = os.getenv("VOBIZ_AUTH_TOKEN", "")
+VOBIZ_PHONE_NUMBER = os.getenv("VOBIZ_PHONE_NUMBER", "")
+VOBIZ_ENCODING = os.getenv("VOBIZ_ENCODING", "audio/x-mulaw")  # mulaw = 8kHz G.711 for Vobiz
+VOBIZ_SAMPLE_RATE = int(os.getenv("VOBIZ_SAMPLE_RATE", "8000"))  # must be int for XML content-type
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
 
 #AWS CREDS 
 AWS_SESSION_TOKEN= os.getenv("AWS_SESSION_TOKEN") 

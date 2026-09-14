@@ -55,6 +55,8 @@ from pipecat.audio.vad.vad_analyzer import VADParams
 from backend.core import config 
 from backend.agents.tools.current import get_current_datetime 
 from backend.agents.tools.end_call import dynamic_end_call  
+from backend.pipecat.idle_handler import IdleHandler
+from backend.agents.prompts import prompt 
 
 logger = logging.getLogger(__name__) 
 
@@ -64,42 +66,54 @@ AUDIO_DIR = BACKEND_DIR / "assets" / "resample_output.wav"
 # rnn noise filter instance 
 rnn_noise = RNNoiseFilter() 
 
+
+
 transport_params = {
-    "webrtc" : lambda : TransportParams(
-        audio_in_enabled=True, 
-        audio_out_enabled=True, 
-        audio_in_filter=rnn_noise, 
-        audio_in_sample_rate=16000, 
-        audio_out_sample_rate=16000, 
-        add_wav_header=True
-        
-    ) , 
-    "vobiz" : lambda : FastAPIWebsocketParams(
+    # SmallWebRTC for browser sessions 
+    "webrtc": lambda: TransportParams(
+        audio_in_enabled=True,
+        audio_out_enabled=True,
+        audio_in_filter=rnn_noise,
+        audio_in_sample_rate=16000,
+        audio_out_sample_rate=16000,
+        audio_out_mixer=SoundfileMixer(
+            sound_files={"office": str(AUDIO_DIR)},
+            default_sound="office",
+            loop=True,
+            volume=2.0,
+        ),
+    ),
+    # Vobiz telephony — bidirectional 8kHz WebSocket stream
+    # NOTE: serializer is NOT set here — VobizFrameSerializer needs stream_id
+    # from the first Vobiz frame (parse_vobiz_start). It is constructed and
+    # passed in FastAPIWebsocketTransport() directly inside the /ws handler.
+    "vobiz": lambda: FastAPIWebsocketParams(
         audio_in_enabled=True,
         audio_out_enabled=True,
         add_wav_header=False,
-        serializer=VobizFrameSerializer , 
-        audio_in_sample_rate=8000, 
-        audio_out_sample_rate=8000, 
-        audio_in_filter=rnn_noise, 
-    )
+        audio_in_sample_rate=8000,
+        audio_out_sample_rate=8000,
+        audio_in_filter=rnn_noise,
+        audio_out_mixer=SoundfileMixer(
+            sound_files={"office": str(AUDIO_DIR)},
+            default_sound="office",
+            loop=True,
+            volume=2.0,
+        ),
+    ),
 }
 
-mixer = SoundfileMixer(
-    sound_files={
-        "office" : str(AUDIO_DIR) , 
-    } ,
-    default_sound="office", 
-    loop=True, 
-    volume=2.0,
-)
 
 async def build_pipeline(
     transport , 
     call_id : str | None = None , 
     sample_rate : str | None = None , 
-): 
+    system_prompt : str = "", 
+    tenant_id : str | None = None , 
+) -> PipelineWorker:
 
+    # Per-call idle handler — must NOT be a module-level singleton
+    idlehandler = IdleHandler()
 
     if config.STT_PROVIDER == "sarvam" : 
         logger.info("[pipeline] Sarvam STT chosen") 
@@ -187,12 +201,12 @@ async def build_pipeline(
 
     # llm config in pipeline 
     llm = AWSBedrockLLMService(
-        model=config.AGENT_MODEL_ID, 
         aws_access_key=config.AWS_ACCESS_KEY_ID , 
         aws_secret_key=config.AWS_SECRET_ACCESS_KEY,
         aws_session_token=config.AWS_SESSION_TOKEN,
         aws_region="ap-south-1",
-        settings=AWSBedrockLLMSettings(
+        settings=AWSBedrockLLMService.Settings(
+            model=config.AGENT_MODEL_ID, 
             enable_prompt_caching=True,
             # prompt to be added 
             system_instruction="" , 
@@ -206,18 +220,19 @@ async def build_pipeline(
         context=conversation_context, 
         user_params=LLMUserAggregatorParams(
             vad_analyzer=silero_vad , 
+            # trigger idle handler after 5 seconds of silence 
             user_idle_timeout=5.0
         )
     )
 
     pipeline = Pipeline([
-        transport.input() , 
-        stt , 
-        user_aggregator , 
-        llm , 
-        tts , 
-        transport.output() , 
-        assistant_aggregator , 
+        transport.input(),
+        stt,
+        user_aggregator,
+        llm,
+        tts,
+        transport.output(),       
+        assistant_aggregator,
     ])
 
 
@@ -230,15 +245,23 @@ async def build_pipeline(
         )
     )
     
+    # @user_aggregator.event_handler("on_user_turn_idle")
+    # async def on_user_turn_idle(aggregator): 
+    #     """ remind the user """ 
+    #     message = {
+    #         "role" : "developer" , 
+    #         "content" : "The user has been quiet for a while. Politely ask if they can hear you and if they are still there"
+    #     }
+
+    #     await aggregator.push_frame(LLMMessagesAppendFrame([message],run_llm=True))
+
     @user_aggregator.event_handler("on_user_turn_idle")
     async def on_user_turn_idle(aggregator): 
-        """ remind the user """ 
-        message = {
-            "role" : "developer" , 
-            "content" : "The user has been quiet for a while. Politely ask if they can hear you and if they are still there"
-        }
+        await idlehandler.handle_idle(aggregator=aggregator)
 
-        await aggregator.push_frame(LLMMessagesAppendFrame([message],run_llm=True))
+    @user_aggregator.event_handler("on_user_turn_started") 
+    async def on_user_turn_started(aggregator): 
+        await idlehandler.reset()    
 
     @llm.event_handler("on_function_calls_started")
     async def on_function_calls_started(service , function_calls): 

@@ -4,16 +4,16 @@ Vobiz CPaaS Telephony REST API Client.
 Client helper for dispatching outbound phone calls and managing SIP call state via Vobiz REST API.
 """
 
-import json 
+import json
 import structlog 
-import logging 
+import logging
 import urllib.parse 
 
-import aiohttp 
+import aiohttp
 
 from backend.core.config import * 
 
-logger = logging.getLogger(__name__) 
+logger = logging.getLogger(__name__)
 
 
 async def trigger_outbound_call(

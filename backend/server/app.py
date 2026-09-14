@@ -6,6 +6,9 @@ import uuid
 import sys 
 import uvicorn 
 
+# backend imports 
+from backend.server.routes.kb_document import kb_docs_router  
+from backend.server.routes.telephony import telephony_router 
 from backend.core.config import * 
 
 # logger import 
@@ -45,6 +48,10 @@ app.add_middleware(
     allow_headers=["*"], 
 )
 
+# including router endpoints 
+app.include_router(kb_docs_router)
+app.include_router(telephony_router)
+
 
 # health endpoint 
 @app.get("/",tags=["Health check"])
@@ -66,6 +73,7 @@ async def websocket_endpoint(
     main websocket endpoint 
     """ 
     await websocket.accept() 
+
 
 
 # entrypoint 
